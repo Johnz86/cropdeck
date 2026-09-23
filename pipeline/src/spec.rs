@@ -6,6 +6,7 @@ use crate::assets::ModelAsset;
 use crate::error::PipelineError;
 use crate::geometry::BoundingBox;
 use crate::tasks::background::RemoveBackgroundStep;
+use crate::tasks::resize::ResizeStep;
 use crate::tasks::upscale::UpscaleStep;
 
 const SUPPORTED_VERSION: u32 = 1;
@@ -41,6 +42,7 @@ pub enum Step {
     RemoveBackground(RemoveBackgroundStep),
     Trim(TrimStep),
     Upscale(UpscaleStep),
+    Resize(ResizeStep),
     Save(SaveStep),
 }
 
@@ -52,6 +54,7 @@ impl Step {
             Self::RemoveBackground(_) => "remove_background",
             Self::Trim(_) => "trim",
             Self::Upscale(_) => "upscale",
+            Self::Resize(_) => "resize",
             Self::Save(_) => "save",
         }
     }
@@ -61,7 +64,7 @@ impl Step {
         match self {
             Self::RemoveBackground(step) => Some(step.model().asset()),
             Self::Upscale(step) => Some(step.model().asset()),
-            Self::Crop(_) | Self::Trim(_) | Self::Save(_) => None,
+            Self::Crop(_) | Self::Trim(_) | Self::Resize(_) | Self::Save(_) => None,
         }
     }
 }
@@ -141,6 +144,7 @@ mod tests {
             { "task": "trim", "margin": 4 },
             { "task": "upscale", "model": "realesr_general_x4v3", "tile_size": 256 },
             { "task": "save", "suffix": "_4x" },
+            { "task": "resize", "mode": "fit", "width": 1024, "height": 1024 },
             { "task": "remove_background" }
         ]
     }"#;
@@ -159,6 +163,7 @@ mod tests {
                 "trim",
                 "upscale",
                 "save",
+                "resize",
                 "remove_background",
             ]
         );

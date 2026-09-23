@@ -9,6 +9,7 @@ use crate::imaging::{crop, load_rgba, save_rgba, trim_transparent};
 use crate::inference::ModelProvider;
 use crate::spec::{PipelineSpec, Step};
 use crate::tasks::background::remove_background;
+use crate::tasks::resize::resize;
 use crate::tasks::upscale::upscale;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -62,6 +63,7 @@ impl<'a> Pipeline<'a> {
             Step::RemoveBackground(settings) => remove_background(&image, settings, self.models),
             Step::Trim(settings) => trim_transparent(&image, settings.margin()),
             Step::Upscale(settings) => upscale(&image, settings, self.models),
+            Step::Resize(settings) => resize(&image, settings),
             Step::Save(settings) => {
                 let extension = outputs.image_extension();
                 save_rgba(&image, &outputs.claim(settings.suffix(), &extension)?)?;
@@ -213,6 +215,20 @@ mod tests {
         let upscaled = image::open(&output).expect("final");
         assert_eq!((upscaled.width(), upscaled.height()), (40, 24));
         assert_eq!(models.loaded(), vec!["realesr-animevideov3-x4"]);
+    }
+
+    #[test]
+    fn resize_step_downscales_working_image() {
+        let dir = TempDir::new().expect("temp dir");
+        let input = write_input(&dir, 40, 20);
+        let output = dir.path().join("result.png");
+        let mut models = FakeModels::default();
+        let spec = r#"{"version":1,"steps":[{"task":"resize","mode":"fit","width":16}]}"#;
+
+        run(spec, &mut models, &input, &output).expect("pipeline succeeds");
+
+        let resized = image::open(&output).expect("final");
+        assert_eq!((resized.width(), resized.height()), (16, 8));
     }
 
     #[test]

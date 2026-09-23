@@ -214,6 +214,21 @@ where
     )
 }
 
+pub fn resized_to_fill<P>(
+    image: &ImageBuffer<P, Vec<P::Subpixel>>,
+    target: Dimensions,
+) -> Result<ImageBuffer<P, Vec<P::Subpixel>>, PipelineError>
+where
+    P: Pixel,
+    ImageBuffer<P, Vec<P::Subpixel>>: IntoImageView + IntoImageViewMut,
+{
+    resample(
+        image,
+        target,
+        &ResizeOptions::new().fit_into_destination(None),
+    )
+}
+
 fn resample<P>(
     image: &ImageBuffer<P, Vec<P::Subpixel>>,
     target: Dimensions,
@@ -352,6 +367,15 @@ mod tests {
 
         assert_eq!(output.dimensions(), (4, 2));
         assert_eq!(output.get_pixel(1, 1), &Rgba([10, 20, 30, 255]));
+    }
+
+    #[test]
+    fn resized_to_fill_crops_to_target_aspect() {
+        let image = RgbaImage::from_pixel(20, 10, Rgba([5, 5, 5, 255]));
+
+        let output = resized_to_fill(&image, Dimensions::new(6, 6)).expect("resize");
+
+        assert_eq!(output.dimensions(), (6, 6));
     }
 
     #[test]
