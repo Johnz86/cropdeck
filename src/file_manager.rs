@@ -54,6 +54,32 @@ pub fn reveal(path: &Path) -> Result<(), FileManagerError> {
     Err(FileManagerError::NoFileManager(path.to_path_buf()))
 }
 
+pub fn open_directory(path: &Path) -> Result<(), FileManagerError> {
+    if open_directory_command(path).run() {
+        Ok(())
+    } else {
+        Err(FileManagerError::NoFileManager(path.to_path_buf()))
+    }
+}
+
+#[cfg(unix)]
+fn open_directory_command(path: &Path) -> RevealCommand {
+    RevealCommand {
+        program: OsString::from("xdg-open"),
+        arguments: vec![path.as_os_str().to_owned()],
+        awaits_exit: true,
+    }
+}
+
+#[cfg(windows)]
+fn open_directory_command(path: &Path) -> RevealCommand {
+    RevealCommand {
+        program: OsString::from("explorer.exe"),
+        arguments: vec![path.as_os_str().to_owned()],
+        awaits_exit: false,
+    }
+}
+
 fn containing_folder(path: &Path) -> Result<&Path, FileManagerError> {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -147,6 +173,14 @@ mod tests {
             reveal_commands(Path::new("crop.png")).expect_err("a bare filename cannot be revealed");
 
         assert!(matches!(error, FileManagerError::NoParent(path) if path == Path::new("crop.png")));
+    }
+
+    #[test]
+    fn open_directory_passes_the_path_as_one_argument() {
+        let path = Path::new("/output folder/processed");
+        let command = open_directory_command(path);
+
+        assert_eq!(command.arguments(), &[path.as_os_str().to_owned()]);
     }
 
     #[cfg(unix)]

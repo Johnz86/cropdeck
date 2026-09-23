@@ -14,6 +14,7 @@ use crate::inference::{ModelProvider, Normalization, image_to_nchw, value_range}
 const PATCH_SIZE: u32 = 14;
 const MAX_ASPECT_RATIO: u32 = 4;
 const DEFAULT_RESOLUTION: NonZeroU32 = NonZeroU32::new(518).expect("resolution is non-zero");
+const DEFAULT_OUTPUT_SUFFIX: &str = "_depth";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,7 +44,7 @@ impl Default for DepthStep {
         Self {
             model: DepthModel::default(),
             resolution: DEFAULT_RESOLUTION,
-            output_suffix: String::from("_depth"),
+            output_suffix: String::from(DEFAULT_OUTPUT_SUFFIX),
         }
     }
 }
@@ -54,7 +55,11 @@ impl DepthStep {
     }
 
     pub(crate) fn output_suffix(&self) -> &str {
-        &self.output_suffix
+        if self.output_suffix.is_empty() {
+            DEFAULT_OUTPUT_SUFFIX
+        } else {
+            &self.output_suffix
+        }
     }
 }
 
@@ -179,5 +184,13 @@ mod tests {
 
         assert_eq!(step.output_suffix(), "_depth");
         assert_eq!(step.resolution.get(), 518);
+    }
+
+    #[test]
+    fn empty_depth_suffix_uses_the_default() {
+        let step: DepthStep =
+            serde_json::from_str(r#"{"output_suffix":""}"#).expect("depth step parses");
+
+        assert_eq!(step.output_suffix(), DEFAULT_OUTPUT_SUFFIX);
     }
 }

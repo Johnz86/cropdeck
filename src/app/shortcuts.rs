@@ -144,6 +144,8 @@ impl CropDeckApp {
             ShortcutAction::OpenFolder => self.open_folder_dialog(),
             ShortcutAction::OpenSettings => self.settings_open = true,
             ShortcutAction::OpenShortcuts => self.shortcut_editor.open(),
+            ShortcutAction::OpenPipelines => self.pipeline_dialog_open = true,
+            ShortcutAction::RunPipeline => self.quick_pipeline_shortcut(),
             ShortcutAction::CopyCrop => self.copy_crop(),
             ShortcutAction::RevealLastExport => self.reveal_last_export(),
             ShortcutAction::CaptureAndAdvance => {

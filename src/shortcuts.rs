@@ -282,6 +282,8 @@ pub enum ShortcutAction {
     OpenFolder,
     OpenSettings,
     OpenShortcuts,
+    OpenPipelines,
+    RunPipeline,
     CopyCrop,
     RevealLastExport,
     CaptureAndAdvance,
@@ -401,7 +403,7 @@ const fn shift(key: Key) -> Chord {
 
 const SPEED_MODIFIERS: ChordModifiers = ChordModifiers::COMMAND.with(ChordModifiers::SHIFT);
 
-pub static SHORTCUTS: [ShortcutSpec; 35] = [
+pub static SHORTCUTS: [ShortcutSpec; 37] = [
     ShortcutSpec {
         action: ShortcutAction::OpenImage,
         category: ShortcutCategory::Application,
@@ -435,6 +437,24 @@ pub static SHORTCUTS: [ShortcutSpec; 35] = [
         name: "open_shortcuts",
         label: "Open keyboard shortcuts",
         defaults: &[command_shift(Key::K)],
+        free_modifiers: ChordModifiers::NONE,
+        repeats: false,
+    },
+    ShortcutSpec {
+        action: ShortcutAction::OpenPipelines,
+        category: ShortcutCategory::Application,
+        name: "open_pipelines",
+        label: "Open pipelines",
+        defaults: &[command_shift(Key::P)],
+        free_modifiers: ChordModifiers::NONE,
+        repeats: false,
+    },
+    ShortcutSpec {
+        action: ShortcutAction::RunPipeline,
+        category: ShortcutCategory::Application,
+        name: "run_pipeline",
+        label: "Choose or run pipeline",
+        defaults: &[command(Key::P)],
         free_modifiers: ChordModifiers::NONE,
         repeats: false,
     },
@@ -856,10 +876,15 @@ impl From<BTreeMap<String, Vec<String>>> for ShortcutBindings {
             let Some(action) = ShortcutAction::from_config_name(&name) else {
                 continue;
             };
-            let mut parsed: Vec<Chord> = chords
-                .iter()
-                .filter_map(|text| Chord::parse(text).ok())
-                .collect();
+            let mut parsed: Vec<Chord> =
+                if action == ShortcutAction::RunPipeline && chords.len() == 1 && chords[0] == "P" {
+                    vec![command(Key::P)]
+                } else {
+                    chords
+                        .iter()
+                        .filter_map(|text| Chord::parse(text).ok())
+                        .collect()
+                };
             parsed.truncate(MAXIMUM_CHORDS_PER_ACTION);
             bindings.chords[action.index()] = parsed;
         }
@@ -930,6 +955,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn old_pipeline_shortcut_migrates_without_replacing_custom_bindings() {
+        let old = BTreeMap::from([(String::from("run_pipeline"), vec![String::from("P")])]);
+        let custom = BTreeMap::from([(String::from("run_pipeline"), vec![String::from("Alt+P")])]);
+
+        let migrated = ShortcutBindings::from(old);
+        let preserved = ShortcutBindings::from(custom);
+
+        assert_eq!(
+            migrated.chords(ShortcutAction::RunPipeline),
+            &[command(Key::P)]
+        );
+        assert_eq!(
+            preserved.chords(ShortcutAction::RunPipeline),
+            &[Chord::new(Key::P, ChordModifiers::ALT)]
+        );
     }
 
     #[test]

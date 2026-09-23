@@ -9,6 +9,9 @@ mod interaction;
 mod output_actions;
 mod panels;
 mod path_field;
+mod pipeline_dialog;
+mod pipeline_form;
+mod pipeline_runs;
 mod shortcut_editor;
 mod shortcuts;
 mod size_rail;
@@ -27,6 +30,8 @@ use crate::export::ExportQueue;
 use crate::filesystem::{DialogKind, FilesystemService};
 use crate::image_io::{ImageQueue, SourceImage};
 use crate::loader::ImageLoader;
+use crate::pipelines::queue::RunQueue;
+use crate::pipelines::service::ProgramService;
 use crate::presets::SizeTier;
 use crate::viewport::TiledTexture;
 
@@ -34,6 +39,8 @@ use self::capture::CapturePlan;
 use self::crop_position::CoordinateEditor;
 use self::panels::RecentExistence;
 use self::path_field::PathField;
+use self::pipeline_dialog::PipelineDialog;
+use self::pipeline_runs::{PipelinePicker, PipelineRuns};
 use self::shortcut_editor::ShortcutEditor;
 use self::shortcuts::InputFocus;
 use self::workspace::WorkspaceState;
@@ -121,6 +128,16 @@ pub struct CropDeckApp {
     destination_field: PathField,
     shortcut_editor: ShortcutEditor,
     coordinate_editor: CoordinateEditor,
+    pipeline_queue: Option<RunQueue>,
+    program_service: Option<ProgramService>,
+    pipeline_runs: PipelineRuns,
+    quick_pipeline: Option<crate::pipelines::PipelineId>,
+    pipeline_picker: Option<PipelinePicker>,
+    pipeline_play_highlight_until: Option<Instant>,
+    pipeline_dialog_open: bool,
+    pipeline_dialog: PipelineDialog,
+    quit_confirmation_open: bool,
+    quit_confirmed: bool,
 }
 
 impl CropDeckApp {
@@ -157,6 +174,27 @@ impl CropDeckApp {
                 startup_errors.push(format!("Filesystem worker could not start: {error}"));
             })
             .ok();
+        let pipeline_data_directory = directories::ProjectDirs::from("org", "cropdeck", "CropDeck")
+            .map(|project| project.data_dir().join("pipeline"));
+        let pipeline_queue = pipeline_data_directory.as_ref().and_then(|directory| {
+            RunQueue::new(
+                creation_context.egui_ctx.clone(),
+                directory.clone(),
+                config.pipelines().paused,
+            )
+            .map_err(|error| {
+                startup_errors.push(format!("Pipeline queue could not start: {error}"))
+            })
+            .ok()
+        });
+        let program_service = pipeline_data_directory.as_ref().and_then(|directory| {
+            ProgramService::new(creation_context.egui_ctx.clone(), directory.clone())
+                .map_err(|error| {
+                    startup_errors
+                        .push(format!("Pipeline program service could not start: {error}"))
+                })
+                .ok()
+        });
         let destination_field = PathField::from_committed(config.export().destination());
         let mut app = Self {
             custom_ratio_width: ratio.width(),
@@ -192,6 +230,16 @@ impl CropDeckApp {
             destination_field,
             shortcut_editor: ShortcutEditor::default(),
             coordinate_editor: CoordinateEditor::default(),
+            pipeline_queue,
+            program_service,
+            pipeline_runs: PipelineRuns::default(),
+            quick_pipeline: None,
+            pipeline_picker: None,
+            pipeline_play_highlight_until: None,
+            pipeline_dialog_open: false,
+            pipeline_dialog: PipelineDialog::default(),
+            quit_confirmation_open: false,
+            quit_confirmed: false,
         };
         if let Some(notice) = startup_notice {
             app.notify(notice);
@@ -213,7 +261,12 @@ impl CropDeckApp {
     fn input_focus(&self, context: &egui::Context) -> InputFocus {
         InputFocus::current(
             context,
-            self.settings_open || self.about_open || self.shortcut_editor.is_open(),
+            self.settings_open
+                || self.about_open
+                || self.shortcut_editor.is_open()
+                || self.pipeline_dialog_open
+                || self.pipeline_picker.is_some()
+                || self.quit_confirmation_open,
         )
     }
 }
@@ -221,9 +274,18 @@ impl CropDeckApp {
 impl eframe::App for CropDeckApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let context = ui.ctx().clone();
+        if context.input(|input| input.viewport().close_requested())
+            && self.pipeline_runs.pending_count() > 0
+            && !self.quit_confirmed
+        {
+            context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.quit_confirmation_open = true;
+        }
         self.poll_filesystem();
         self.poll_loader(&context);
+        self.poll_pipeline_service();
         self.poll_exports();
+        self.poll_pipeline_queue();
         self.poll_clipboard();
         self.toolbar(ui);
         self.status_bar(ui);
@@ -237,6 +299,15 @@ impl eframe::App for CropDeckApp {
         }
         if self.shortcut_editor.is_open() {
             self.shortcut_dialog(&context);
+        }
+        if self.pipeline_dialog_open {
+            self.pipeline_dialog(&context);
+        }
+        if self.pipeline_picker.is_some() {
+            self.show_pipeline_picker(&context);
+        }
+        if self.quit_confirmation_open {
+            self.quit_confirmation(&context);
         }
     }
 
@@ -261,6 +332,12 @@ impl eframe::App for CropDeckApp {
         {
             self.report_error(format!("Filesystem worker could not stop cleanly: {error}"));
         }
+        if let Some(pipeline_queue) = self.pipeline_queue.take()
+            && let Err(error) = pipeline_queue.shutdown()
+        {
+            self.report_error(format!("Pipeline queue could not stop cleanly: {error}"));
+        }
+        self.program_service.take();
         if let Err(error) = self.config.save() {
             self.report_error(format!("Settings could not be saved: {error}"));
         }

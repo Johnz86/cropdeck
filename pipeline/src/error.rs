@@ -112,8 +112,11 @@ pub enum PipelineError {
         actual: String,
     },
 
-    #[error("output {0} collides with the input or another output of the same job")]
+    #[error("output {0} would replace the input or an existing output")]
     OutputCollision(PathBuf),
+
+    #[error("two steps produce output {0}; give their side outputs distinct suffixes")]
+    DuplicateOutput(PathBuf),
 
     #[error("output {0} needs a file name ending in .png, .jpg, .jpeg, or .webp")]
     UnsupportedOutput(PathBuf),

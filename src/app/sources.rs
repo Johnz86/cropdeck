@@ -121,6 +121,15 @@ impl CropDeckApp {
                 FilesystemEvent::DialogClosed { kind, path } => {
                     self.apply_dialog_result(kind, path);
                 }
+                FilesystemEvent::PipelineDialogClosed { kind, paths } => {
+                    self.apply_pipeline_dialog_result(kind, paths);
+                }
+                FilesystemEvent::PipelineDocumentRead { path, result } => {
+                    self.apply_pipeline_document_read(path, result);
+                }
+                FilesystemEvent::PipelineDocumentWritten { path, result } => {
+                    self.apply_pipeline_document_written(path, result);
+                }
                 FilesystemEvent::Revealed { path, outcome } => {
                     self.apply_reveal_result(path, outcome);
                 }

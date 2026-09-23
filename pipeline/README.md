@@ -40,14 +40,36 @@ a matching checksum are skipped. The models directory defaults to `models` and c
 `--models-dir` or the `CROPDECK_PIPELINE_MODELS` environment variable.
 
 `run` accepts one input with `--output <file>` or several inputs with `--output-dir <dir>`, where
-every output is named after its input stem with a `.png` extension. Each successful job prints one
-JSON line to standard output that lists every file it wrote, which lets CropDeck or scripts pick up
-the results. Logs and progress bars go to standard error. The process exits with a failure code
-when any input fails, but it still processes the remaining inputs.
+every output is named after its input stem with a `.png` extension. It refuses to overwrite an
+existing final or side output by default. Use `--on-exists increment` to select the first free
+stem, including when the requested output names the input, or `--on-exists overwrite` when
+replacement is intentional. Every output is staged in its
+destination directory and published only after the write finishes. Logs go to standard error;
+standard output contains one JSON event per line. The process exits with code 1 when any input
+fails, but it still processes the remaining inputs. Invalid arguments or documents exit with code
+2.
 
 ```json
-{"input":"exports/page_004_001.png","outputs":["out/page_004_001_depth.png","out/page_004_001.txt","out/page_004_001.png"],"elapsed_ms":5423}
+{"event":"job_started","input":"exports/page_004_001.png","steps":2}
+{"event":"step_started","index":0,"task":"estimate_depth"}
+{"event":"step_finished","index":0,"task":"estimate_depth","elapsed_ms":812}
+{"event":"job_finished","input":"exports/page_004_001.png","outputs":["out/page_004_001_depth.png","out/page_004_001.png"],"elapsed_ms":5423}
 ```
+
+`job_failed` includes an `error` message. `fetch` emits `download_started`,
+`download_progress`, and `download_finished`. Unknown events and fields may be added without
+changing protocol 1. Scripts that read the old report line can continue reading `outputs` from
+`job_finished`.
+
+## Program protocol
+
+`describe` prints one JSON object with protocol version 1, the program identity, document
+version, task descriptors, and templates. CropDeck uses the descriptors to render the Pipelines
+editor, so new tasks need no CropDeck release. `validate --pipeline <file>` parses a document
+without opening images or models; it writes an error object to standard output and exits with code
+2 if invalid. `run`, `validate`, and `fetch` accept `--pipeline -` to read the document from
+standard input. CropDeck passes arguments as separate values and the document on standard input;
+it never constructs a shell command. A missing `--pipeline` on `fetch` still fetches all models.
 
 ## Pipeline format
 
@@ -78,7 +100,7 @@ Every field except `task` has a default.
 | `resize` | `mode`: `fit` with `width` and/or `height` and `allow_enlarge` (`false`); `fill` or `stretch` with both `width` and `height` |
 | `estimate_depth` | `model`: `depth_anything_v2_small`; `resolution`: `518`; `output_suffix`: `_depth` |
 | `transcribe` | `endpoint`: `http://localhost:8000/v1`; `model`: `google/gemma-4-26b-a4b-qat`; `prompt`: a dataset caption prompt; `system_prompt`: none; `max_tokens`: `1024`; `temperature`: `0.2`; `reasoning_effort`: `none`; `max_image_edge`: `1024` (the image is flattened onto white and sent as JPEG); `timeout_seconds`: `300`; `output_suffix`: empty |
-| `save` | `suffix`, required |
+| `save` | `suffix`, default `_snapshot` |
 
 `fit` keeps the aspect ratio inside the given bounds and never enlarges unless `allow_enlarge` is
 set. `fill` crops the center to the target aspect ratio and produces exactly the requested size.
@@ -88,9 +110,12 @@ set. `fill` crops the center to the target aspect ratio and produces exactly the
 whole token budget thinking and return empty content. The pipeline reports that case as an error
 that names the finish reason.
 
-Two outputs of the same job can never share a path, and no output may overwrite the input, even
+The final working image is saved automatically. A `save` step writes an additional snapshot, and
+an empty `save` suffix uses `_snapshot` to avoid duplicating the final image path. Two outputs of
+the same job can never share a path, and no output may overwrite the input, even
 through `..` components or symbolic links, because paths are compared after canonicalization.
-The pipeline refuses such a job before writing the colliding file. Claimed paths are remembered for
+`increment` moves an input-name collision to a free stem; duplicate step outputs are rejected
+before any step runs. Claimed paths are remembered for
 the whole invocation, so a later job cannot overwrite a side output of an earlier one either, and
 with `--output-dir` two inputs that would produce the same output name, such as `a/page.png` and
 `b/page.jpg`, are rejected before any job starts. Downloaded models are written with mode 0644 on

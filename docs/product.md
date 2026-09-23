@@ -20,7 +20,7 @@ Two explicit output actions sit beside the export: the current crop can be copie
 
 ## Interaction principles
 
-The source image should dominate the window, and nothing that is adjusted repeatedly while looking at it may cover it or close on its own. The top bar is a permanent format bar: the File menu, numbered quick ratio chips, a catalog picker, custom ratio fields, and Capture. It stays in place with no image open so the ratio can be chosen before opening a folder and the layout never reflows. Controls that cannot act in the current state are disabled rather than hidden. The footer is a status bar with contextual queue navigation, viewport sizing, an editable crop position, a lock that keeps that position across images, the size rail showing only tiers that fit the source, the crop dimensions, capture count, and the latest message.
+The source image should dominate the window, and nothing that is adjusted repeatedly while looking at it may cover it or close on its own. The top bar is a permanent format bar: the File menu, numbered quick ratio chips, a catalog picker, custom ratio fields, and a crop-glyph Capture action. Quick pipeline Play and Stop icons appear only while a pipeline is armed. It stays in place with no image open so the ratio can be chosen before opening a folder and the layout never reflows. Controls that cannot act in the current state are disabled rather than hidden. The footer is a status bar with contextual queue navigation, viewport sizing, an editable crop position, a lock that keeps that position across images, the size rail showing only tiers that fit the source, the crop dimensions, capture count, and the latest message.
 
 Every surface has one dismissal contract. Docked surfaces never close. Menus and the catalog picker close on a pick, a click outside, or Esc. Settings, Keyboard shortcuts, and About are modal dialogs that dim the canvas and close on Esc or Close. Esc during a shortcut recording cancels the recording rather than the dialog. Workspace shortcuts are suppressed only while a text field has focus or a modal is open; a shortcut pressed while a menu is open closes the menu and then runs.
 
@@ -32,7 +32,11 @@ Every command exposed through a keyboard shortcut must also have a compact point
 
 CropDeck is not a painting, compositing, asset management, generation, or video editing tool. The core should not acquire layers, brushes, typography, masks, generative fill, model runtimes, cloud accounts, mandatory telemetry, or an embedded generation interface.
 
-Image cleanup and downstream processing should remain optional and modular. A future external processing contract is preferable to embedding large model runtimes or recreating established image processing suites.
+Image cleanup and downstream processing remain optional and modular. Pipelines run in external
+programs through a versioned command-line protocol, so the core never links model runtimes or an
+HTTP client. Users can run a pipeline after every completed export or on demand, and a pipeline
+failure never changes the export or its receipt. CropDeck itself makes no network requests;
+configured external programs may do so for model downloads or user-selected services.
 
 ## Supported platforms
 

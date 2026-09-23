@@ -9,6 +9,7 @@ use thiserror::Error;
 
 use crate::crop::AspectRatio;
 use crate::naming::FilenameTemplate;
+use crate::pipelines::{PipelineError, PipelineSettings};
 use crate::shortcuts::ShortcutBindings;
 
 const CONFIG_FILE_NAME: &str = "config.json";
@@ -210,6 +211,7 @@ pub struct AppConfig {
     cache_budget_megabytes: u32,
     recent_sources: Vec<RecentSource>,
     shortcuts: ShortcutBindings,
+    pipelines: PipelineSettings,
 
     #[serde(skip)]
     revision: u64,
@@ -224,6 +226,7 @@ impl PartialEq for AppConfig {
             && self.cache_budget_megabytes == other.cache_budget_megabytes
             && self.recent_sources == other.recent_sources
             && self.shortcuts == other.shortcuts
+            && self.pipelines == other.pipelines
     }
 }
 
@@ -297,6 +300,16 @@ impl AppConfig {
 
     pub fn shortcuts_mut(&mut self) -> &mut ShortcutBindings {
         &mut self.shortcuts
+    }
+
+    #[must_use]
+    pub const fn pipelines(&self) -> &PipelineSettings {
+        &self.pipelines
+    }
+
+    pub fn pipelines_mut(&mut self) -> &mut PipelineSettings {
+        self.revision = self.revision.wrapping_add(1);
+        &mut self.pipelines
     }
 
     #[must_use]
@@ -390,7 +403,9 @@ impl AppConfig {
     pub fn validate(&self) -> Result<(), ConfigValidationError> {
         self.export.validate()?;
         validate_advance(self.capture_advance_percent)?;
-        validate_cache_budget(self.cache_budget_megabytes)
+        validate_cache_budget(self.cache_budget_megabytes)?;
+        self.pipelines.validate()?;
+        Ok(())
     }
 }
 
@@ -404,6 +419,7 @@ impl Default for AppConfig {
             cache_budget_megabytes: 1_024,
             recent_sources: Vec::new(),
             shortcuts: ShortcutBindings::default(),
+            pipelines: PipelineSettings::default(),
             revision: 0,
         }
     }
@@ -428,6 +444,9 @@ pub enum ConfigValidationError {
 
     #[error(transparent)]
     FilenameTemplate(#[from] crate::naming::TemplateError),
+
+    #[error(transparent)]
+    Pipeline(#[from] PipelineError),
 }
 
 #[derive(Debug, Error)]
@@ -629,6 +648,21 @@ mod tests {
         assert_eq!(config.export().quality(), 90);
         assert_eq!(config.capture_advance_percent(), 85);
         assert_eq!(config.cache_budget_megabytes(), 1_024);
+        assert!(config.pipelines().definitions.is_empty());
+    }
+
+    #[test]
+    fn older_config_without_pipelines_loads_with_feature_disabled() {
+        let mut document = serde_json::to_value(AppConfig::default()).expect("config JSON");
+        document
+            .as_object_mut()
+            .expect("config object")
+            .remove("pipelines");
+
+        let loaded: AppConfig = serde_json::from_value(document).expect("older config parses");
+
+        assert!(loaded.pipelines().definitions.is_empty());
+        loaded.validate().expect("older config validates");
     }
 
     #[test]

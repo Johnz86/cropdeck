@@ -2,11 +2,11 @@ use eframe::egui;
 
 egui_phosphor::subset! {
     pub(super) mod phosphor {
-        use regular::{LINK, LINK_BREAK};
+        use regular::{CROP, LINK, LINK_BREAK, PLAY, STOP};
     }
 }
 
-pub(super) use phosphor::regular::{LINK, LINK_BREAK};
+pub(super) use phosphor::regular::{CROP, LINK, LINK_BREAK, PLAY, STOP};
 
 pub(super) fn install(context: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
@@ -23,7 +23,11 @@ mod tests {
         output.textures_delta.clear();
         context.fonts_mut(|fonts| {
             let font = egui::FontId::proportional(14.0);
-            fonts.has_glyphs(&font, LINK) && fonts.has_glyphs(&font, LINK_BREAK)
+            fonts.has_glyphs(&font, LINK)
+                && fonts.has_glyphs(&font, LINK_BREAK)
+                && fonts.has_glyphs(&font, CROP)
+                && fonts.has_glyphs(&font, PLAY)
+                && fonts.has_glyphs(&font, STOP)
         })
     }
 

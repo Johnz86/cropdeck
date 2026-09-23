@@ -32,10 +32,6 @@ A JSON manifest can expose source paths, nominal ratios, effective dimensions, c
 
 Profiles can bind a nominal ratio, crop tier, export dimensions, format, quality, and naming template for a downstream model or video workflow. Profiles should reference catalog data rather than copy dimensions into UI code. Model specific metadata belongs in a versioned catalog extension and must not be inferred from a size alone.
 
-### External post processing
-
-A later opt in hook can pass completed exports to an external command. It must be disabled by default, avoid shell interpolation, expose arguments as separate values, bound concurrency, report failures without losing the crop receipt, and require explicit configuration. Embedded model runtimes remain outside the core.
-
 ## Optional format work
 
 AVIF support and metadata preservation policies remain deferred. They should be feature gated if they introduce native dependencies or materially increase the binary. Metadata stripping remains the predictable default for generation inputs. 

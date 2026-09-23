@@ -170,6 +170,7 @@ impl CropDeckApp {
                         receipt.height()
                     ));
                     self.last_export = Some(receipt.destination().to_path_buf());
+                    self.dispatch_completed_export(receipt.destination());
                 }
                 Err(error) => {
                     if matches!(

@@ -28,7 +28,8 @@ development without slowing incremental compilation of application code.
 | `arboard` | System clipboard images on Windows and Linux, with the X11 and Wayland data control backends instead of hand written selection handling |
 | `percent-encoding` | File URI escaping for the Linux reveal call; a Unix only dependency and far smaller than a URL parser |
 | `egui-phosphor` | Phosphor icon glyphs such as the footer chain and broken chain; the `subset` feature keeps only the named icons at compile time, so the embedded font stays a few kilobytes instead of about 500 KB and no SVG rasterizer is needed |
-| `crossbeam-channel` | Background decode, scan, probe, and export workers |
+| `crossbeam-channel` | Background decode, scan, probe, export, pipeline run, and program-service workers |
+| `getrandom` | Stable random pipeline identifiers without a larger random-number framework |
 | `chrono` | Local date token with minimal clock/std features |
 | `tempfile` | Filesystem tests; development dependency only |
 
@@ -46,6 +47,37 @@ development without slowing incremental compilation of application code.
   must stay on the UI thread, because the capture needs that index in the same frame for the
   history label and the status message. The atomic create-new open is the actual overwrite guard,
   covering the window between resolution and writing that the probe cannot see.
+
+### Pipeline integration
+
+Pipeline definitions live in config.json and default to an empty list, so post-processing is off
+until the user creates a pipeline. Each has a random stable identifier, fixed output-folder slug,
+program kind, triggers, and opaque JSON steps. Opaque steps retain settings when a task disappears
+from a program catalog. Structural config validation permits an incomplete modal draft to be saved,
+while run validation refuses to dispatch it. A catalog drives the modal's fields, including nested variant fields; the
+bundled catalog is linked to the parser by an exhaustive task-kind match and option tests.
+
+CropDeck never links the pipeline crate. Its run queue owns one worker and one process-launch site
+for all runs and model downloads. Jobs snapshot the definition and input when queued, with a
+shared rendered document for jobs of the same revision. Processes get individual arguments and a
+document on standard input. One child is waited on and its pipes are drained before the next
+starts, so model sessions do not compete for the same CPU and memory. A separate program-service
+worker handles the short describe, availability, and validate requests, with a timeout so a stalled
+external program cannot hold shutdown indefinitely.
+
+Dispatch copies Settings, Destination into a job snapshot only when that pipeline has no explicit
+output folder. This makes inherited folders follow later crop destination changes without moving
+jobs already queued or changing pipelines with their own folders. Quick-run selection is temporary
+UI state, independent of the pipeline selected in the configuration modal; Stop clears that
+selection but leaves queued and running jobs alone.
+
+The bundled program plans final and side outputs before executing steps. It refuses existing
+paths by default, increments a shared stem when requested by CropDeck, and publishes every output
+from a temporary file in the destination directory. This keeps cancelled or failing jobs from
+leaving truncated results. A command-kind pipeline has no catalog or output list and controls its
+own writes; its output folder can be opened from the queue history. The export worker never waits
+for either pipeline worker, and a pipeline failure changes only pipeline status, never the crop
+receipt, history, or last-export target.
 
 ### Clipboard and reveal
 
@@ -225,11 +257,11 @@ outer corners are rounded over the visible segments only, so a small source show
 instead of dead buttons. Max is always present. Automatic size preference highlights only a tier
 whose exact pixels match the crop.
 
-The first toolbar item is a File menu with Open image, Open folder, an Open recent submenu, Settings,
-Keyboard shortcuts, and About. Recent entries carry the file name, parent folder, and image count for folders, and
-missing entries are marked rather than silently dropped. Capture is the single primary action and
-shows its key. With no image open the same open actions and recent list are drawn in the empty
-workspace.
+The first toolbar item is a File menu with Open image, Open folder, Open recent and Pipelines
+submenus, Copy crop, Settings, Keyboard shortcuts, and About. Recent entries carry the file name,
+parent folder, and image count for folders, and missing entries are marked rather than silently
+dropped. Capture is the single primary action and uses a crop glyph with its shortcut in the
+tooltip. With no image open the same open actions and recent list are drawn in the empty workspace.
 
 Settings, Keyboard shortcuts, and About use egui's modal container so they dim the canvas, block
 workspace input, and close on Esc, the backdrop, or Close. Filename template errors are shown

@@ -23,6 +23,22 @@ pub enum FetchOutcome {
     Downloaded,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum FetchEvent {
+    DownloadStarted {
+        model: String,
+    },
+    DownloadProgress {
+        model: String,
+        received: u64,
+        total: u64,
+    },
+    DownloadFinished {
+        model: String,
+    },
+}
+
 pub trait ByteSource {
     fn open(&self, url: &'static str) -> Result<Box<dyn Read + Send>, PipelineError>;
 }
@@ -49,14 +65,29 @@ pub fn fetch_asset(
     models_dir: &Path,
     asset: &'static ModelAsset,
 ) -> Result<FetchOutcome, PipelineError> {
+    fetch_asset_with(source, models_dir, asset, &mut |_| {})
+}
+
+pub fn fetch_asset_with(
+    source: &dyn ByteSource,
+    models_dir: &Path,
+    asset: &'static ModelAsset,
+    emit: &mut dyn FnMut(FetchEvent),
+) -> Result<FetchOutcome, PipelineError> {
     let path = models_dir.join(asset.relative_path);
+    emit(FetchEvent::DownloadStarted {
+        model: asset.name.to_owned(),
+    });
     if path.is_file() && sha256_file(&path)? == asset.sha256 {
+        emit(FetchEvent::DownloadFinished {
+            model: asset.name.to_owned(),
+        });
         return Ok(FetchOutcome::AlreadyPresent);
     }
     ensure_parent_dir(&path)?;
     let directory = path.parent().unwrap_or(models_dir);
     let staging = staging_file(directory).map_err(PipelineError::io_at(directory))?;
-    let digest = download(source, asset, staging.as_file())?;
+    let digest = download(source, asset, staging.as_file(), emit)?;
     if digest != asset.sha256 {
         return Err(PipelineError::ChecksumMismatch {
             path,
@@ -68,6 +99,9 @@ pub fn fetch_asset(
         path,
         source: error.error,
     })?;
+    emit(FetchEvent::DownloadFinished {
+        model: asset.name.to_owned(),
+    });
     Ok(FetchOutcome::Downloaded)
 }
 
@@ -88,14 +122,29 @@ fn download(
     source: &dyn ByteSource,
     asset: &'static ModelAsset,
     file: &File,
+    emit: &mut dyn FnMut(FetchEvent),
 ) -> Result<String, PipelineError> {
     let mut writer = HashingWriter::new(BufWriter::new(file));
     let progress = byte_progress(asset.size_bytes, asset.name.to_owned());
-    let copied = io::copy(
-        &mut progress.wrap_read(source.open(asset.url)?),
-        &mut writer,
-    )
-    .and_then(|_| writer.inner.flush());
+    let mut received = 0u64;
+    let mut reader = progress.wrap_read(source.open(asset.url)?);
+    let mut buffer = [0u8; 64 * 1024];
+    let copied = (|| -> io::Result<()> {
+        loop {
+            let count = reader.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            writer.write_all(&buffer[..count])?;
+            received += count as u64;
+            emit(FetchEvent::DownloadProgress {
+                model: asset.name.to_owned(),
+                received,
+                total: asset.size_bytes,
+            });
+        }
+        writer.flush()
+    })();
     progress.finish_and_clear();
     copied.map_err(|source| PipelineError::Download {
         url: asset.url,
@@ -249,5 +298,46 @@ mod tests {
 
         assert_eq!(outcome, FetchOutcome::Downloaded);
         assert_eq!(sha256_file(&path).expect("hash"), HELLO_SHA256);
+    }
+
+    #[test]
+    fn fetch_events_cover_download_and_cached_model() {
+        let dir = TempDir::new().expect("temp dir");
+        let source = StaticSource::new(b"hello");
+        let mut first = Vec::new();
+        let mut cached = Vec::new();
+
+        fetch_asset_with(&source, dir.path(), &HELLO_ASSET, &mut |event| {
+            first.push(event)
+        })
+        .expect("download");
+        fetch_asset_with(&source, dir.path(), &HELLO_ASSET, &mut |event| {
+            cached.push(event)
+        })
+        .expect("cached");
+
+        assert!(matches!(
+            first.first(),
+            Some(FetchEvent::DownloadStarted { .. })
+        ));
+        assert!(matches!(
+            first.last(),
+            Some(FetchEvent::DownloadFinished { .. })
+        ));
+        assert!(first.iter().any(|event| matches!(
+            event,
+            FetchEvent::DownloadProgress {
+                received: 5,
+                total: 5,
+                ..
+            }
+        )));
+        assert_eq!(cached.len(), 2);
+        assert!(matches!(cached[0], FetchEvent::DownloadStarted { .. }));
+        assert!(matches!(cached[1], FetchEvent::DownloadFinished { .. }));
+        assert_eq!(
+            serde_json::to_value(&first[0]).expect("serialize event")["event"],
+            "download_started"
+        );
     }
 }

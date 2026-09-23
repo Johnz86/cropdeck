@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use image::{ImageFormat, RgbaImage};
 use serde::Serialize;
+use tempfile::Builder;
 
 use crate::error::PipelineError;
 use crate::imaging::{crop, load_rgba, save_gray16, save_rgba, trim_transparent};
@@ -22,6 +23,41 @@ pub struct JobReport {
     pub input: PathBuf,
     pub outputs: Vec<PathBuf>,
     pub elapsed_ms: u128,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum OnExists {
+    #[default]
+    Fail,
+    Increment,
+    Overwrite,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum RunEvent {
+    JobStarted {
+        input: PathBuf,
+        steps: usize,
+    },
+    StepStarted {
+        index: usize,
+        task: String,
+    },
+    StepFinished {
+        index: usize,
+        task: String,
+        elapsed_ms: u128,
+    },
+    JobFinished {
+        input: PathBuf,
+        outputs: Vec<PathBuf>,
+        elapsed_ms: u128,
+    },
+    JobFailed {
+        input: PathBuf,
+        error: String,
+    },
 }
 
 pub struct Pipeline<'a> {
@@ -46,6 +82,16 @@ impl<'a> Pipeline<'a> {
     }
 
     pub fn run(&mut self, input: &Path, output: &Path) -> Result<JobReport, PipelineError> {
+        self.run_with(input, output, OnExists::Fail, &mut |_| {})
+    }
+
+    pub fn run_with(
+        &mut self,
+        input: &Path,
+        output: &Path,
+        on_exists: OnExists,
+        emit: &mut dyn FnMut(RunEvent),
+    ) -> Result<JobReport, PipelineError> {
         let started = Instant::now();
         let Self {
             spec,
@@ -53,11 +99,24 @@ impl<'a> Pipeline<'a> {
             chat,
             claimed,
         } = self;
-        let mut outputs = OutputSet::new(input, output, claimed)?;
+        let mut outputs = OutputSet::new(input, output, spec, claimed, on_exists)?;
         let mut image = load_rgba(input)?;
-        for step in spec.steps() {
+        emit(RunEvent::JobStarted {
+            input: input.to_path_buf(),
+            steps: spec.steps().len(),
+        });
+        for (index, step) in spec.steps().iter().enumerate() {
+            emit(RunEvent::StepStarted {
+                index,
+                task: step.name().to_owned(),
+            });
             let step_started = Instant::now();
             image = apply(step, image, &mut **models, *chat, &mut outputs)?;
+            emit(RunEvent::StepFinished {
+                index,
+                task: step.name().to_owned(),
+                elapsed_ms: step_started.elapsed().as_millis(),
+            });
             tracing::info!(
                 task = step.name(),
                 width = image.width(),
@@ -66,7 +125,8 @@ impl<'a> Pipeline<'a> {
                 "step finished"
             );
         }
-        save_rgba(&image, &outputs.claim_final()?)?;
+        let final_output = outputs.claim_final()?;
+        save_output(&final_output, on_exists, |path| save_rgba(&image, path))?;
         Ok(JobReport {
             input: input.to_path_buf(),
             outputs: outputs.written,
@@ -90,25 +150,54 @@ fn apply(
         Step::Resize(settings) => resize(image, settings),
         Step::EstimateDepth(settings) => {
             let depth = estimate_depth(&image, settings, models)?;
-            save_gray16(
-                &depth,
-                &outputs.claim(settings.output_suffix(), Some("png"))?,
-            )?;
+            let path = outputs.claim(settings.output_suffix(), Some("png"))?;
+            save_output(&path, outputs.on_exists, |temporary| {
+                save_gray16(&depth, temporary)
+            })?;
             Ok(image)
         }
         Step::Transcribe(settings) => {
             let text = transcribe(&image, settings, chat)?;
-            write_text(
-                &outputs.claim(settings.output_suffix(), Some("txt"))?,
-                &text,
-            )?;
+            let path = outputs.claim(settings.output_suffix(), Some("txt"))?;
+            save_output(&path, outputs.on_exists, |temporary| {
+                write_text(temporary, &text)
+            })?;
             Ok(image)
         }
         Step::Save(settings) => {
-            save_rgba(&image, &outputs.claim(settings.suffix(), None)?)?;
+            let path = outputs.claim(settings.suffix(), None)?;
+            save_output(&path, outputs.on_exists, |temporary| {
+                save_rgba(&image, temporary)
+            })?;
             Ok(image)
         }
     }
+}
+
+fn save_output(
+    path: &Path,
+    on_exists: OnExists,
+    write: impl FnOnce(&Path) -> Result<(), PipelineError>,
+) -> Result<(), PipelineError> {
+    let parent = path
+        .parent()
+        .expect("planned output has a parent directory");
+    let suffix = path.extension().expect("planned output has an extension");
+    let suffix = format!(".{}", suffix.to_string_lossy());
+    let staging = Builder::new()
+        .suffix(&suffix)
+        .tempfile_in(parent)
+        .map_err(PipelineError::io_at(parent))?;
+    write(staging.path())?;
+    let result = match on_exists {
+        OnExists::Overwrite => staging.persist(path),
+        OnExists::Fail | OnExists::Increment => staging.persist_noclobber(path),
+    };
+    result.map_err(|error| PipelineError::Io {
+        path: path.to_path_buf(),
+        source: error.error,
+    })?;
+    Ok(())
 }
 
 fn write_text(path: &Path, text: &str) -> Result<(), PipelineError> {
@@ -130,13 +219,16 @@ struct OutputSet<'a> {
     final_output: PathBuf,
     claimed: &'a mut HashSet<PathBuf>,
     written: Vec<PathBuf>,
+    on_exists: OnExists,
 }
 
 impl<'a> OutputSet<'a> {
     fn new(
         input: &Path,
         output: &Path,
+        spec: &PipelineSpec,
         claimed: &'a mut HashSet<PathBuf>,
+        on_exists: OnExists,
     ) -> Result<Self, PipelineError> {
         let unsupported = || PipelineError::UnsupportedOutput(output.to_path_buf());
         if !matches!(
@@ -145,9 +237,7 @@ impl<'a> OutputSet<'a> {
         ) {
             return Err(unsupported());
         }
-        let (Some(file_name), Some(stem), Some(extension)) =
-            (output.file_name(), output.file_stem(), output.extension())
-        else {
+        let (Some(stem), Some(extension)) = (output.file_stem(), output.extension()) else {
             return Err(unsupported());
         };
         let input = fs::canonicalize(input).map_err(PipelineError::io_at(input))?;
@@ -157,18 +247,74 @@ impl<'a> OutputSet<'a> {
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent).map_err(PipelineError::io_at(parent))?;
         let directory = fs::canonicalize(parent).map_err(PipelineError::io_at(parent))?;
-        let final_output = directory.join(file_name);
-        if resolved(&final_output)? == input {
-            return Err(PipelineError::OutputCollision(output.to_path_buf()));
-        }
+        let base_stem = stem.to_string_lossy();
+        let mut stem = base_stem.to_string();
+        let mut candidate_number = 2u64;
+        let extension = extension.to_string_lossy().into_owned();
+        let planned = loop {
+            let final_output = directory.join(format!("{stem}.{extension}"));
+            let mut paths = vec![final_output];
+            paths.extend(
+                spec.steps()
+                    .iter()
+                    .filter_map(|step| match step {
+                        Step::Save(settings) => Some((settings.suffix(), extension.as_str())),
+                        Step::EstimateDepth(settings) => Some((settings.output_suffix(), "png")),
+                        Step::Transcribe(settings) => Some((settings.output_suffix(), "txt")),
+                        Step::Crop(_)
+                        | Step::RemoveBackground(_)
+                        | Step::Trim(_)
+                        | Step::Upscale(_)
+                        | Step::Resize(_) => None,
+                    })
+                    .map(|(suffix, ext)| directory.join(format!("{stem}{suffix}.{ext}"))),
+            );
+            let mut unique = HashSet::with_capacity(paths.len());
+            let mut input_collision = None;
+            for path in &paths {
+                if !unique.insert(path.clone()) {
+                    return Err(PipelineError::DuplicateOutput(path.clone()));
+                }
+                if resolved(path)? == input {
+                    input_collision = Some(path);
+                }
+            }
+            if on_exists == OnExists::Overwrite {
+                if let Some(path) = input_collision {
+                    return Err(PipelineError::OutputCollision(path.clone()));
+                }
+                break paths;
+            }
+            let occupied = input_collision.or_else(|| {
+                paths
+                    .iter()
+                    .find(|path| claimed.contains(*path) || path.exists())
+            });
+            match (on_exists, occupied) {
+                (_, None) => break paths,
+                (OnExists::Fail, Some(path)) => {
+                    return Err(PipelineError::OutputCollision((*path).clone()));
+                }
+                (OnExists::Increment, Some(_)) => {
+                    stem = format!("{base_stem}_{candidate_number}");
+                    candidate_number = candidate_number
+                        .checked_add(1)
+                        .ok_or_else(|| PipelineError::OutputCollision(output.to_path_buf()))?;
+                }
+                (OnExists::Overwrite, Some(_)) => unreachable!("handled above"),
+            }
+        };
+        let final_output = planned[0].clone();
+        claimed.extend(planned);
         Ok(Self {
             input,
-            stem: stem.to_string_lossy().into_owned(),
-            extension: extension.to_string_lossy().into_owned(),
+            stem,
+            extension,
             final_output,
             directory,
             claimed,
             written: Vec::new(),
+            on_exists,
         })
     }
 
@@ -178,7 +324,7 @@ impl<'a> OutputSet<'a> {
             .directory
             .join(format!("{}{suffix}.{extension}", self.stem));
         if path == self.final_output {
-            return Err(PipelineError::OutputCollision(path));
+            return Err(PipelineError::DuplicateOutput(path));
         }
         self.register(path)
     }
@@ -188,7 +334,10 @@ impl<'a> OutputSet<'a> {
     }
 
     fn register(&mut self, path: PathBuf) -> Result<PathBuf, PipelineError> {
-        if resolved(&path)? == self.input || !self.claimed.insert(path.clone()) {
+        if self.written.contains(&path) {
+            return Err(PipelineError::DuplicateOutput(path));
+        }
+        if resolved(&path)? == self.input || !self.claimed.contains(&path) {
             return Err(PipelineError::OutputCollision(path));
         }
         self.written.push(path.clone());
@@ -306,6 +455,33 @@ mod tests {
         assert_eq!(file_names(&report), vec!["result_depth.png", "result.png"]);
         let depth = image::open(&report.outputs[0]).expect("depth map");
         assert_eq!(depth.color(), image::ColorType::L16);
+    }
+
+    #[test]
+    fn manual_depth_pipeline_with_empty_save_suffix_preserves_its_input() {
+        let dir = TempDir::new().expect("temp dir");
+        let input = write_input(&dir, 28, 28);
+        let original = fs::read(&input).expect("original input");
+        let spec = PipelineSpec::from_json(
+            r#"{"version":1,"steps":[{"task":"estimate_depth","resolution":28},{"task":"save","suffix":""}]}"#,
+        )
+        .expect("saved pipeline parses");
+        let mut models = FakeModels::with_session(horizontal_ramp_session());
+        let chat = FakeChat::replying("unused");
+
+        let report = Pipeline::new(&spec, &mut models, &chat)
+            .run_with(&input, &input, OnExists::Increment, &mut |_| {})
+            .expect("manual depth run");
+
+        assert_eq!(
+            file_names(&report),
+            vec!["input_2_depth.png", "input_2_snapshot.png", "input_2.png"]
+        );
+        assert_eq!(fs::read(&input).expect("unchanged input"), original);
+        assert_eq!(
+            image::open(&report.outputs[0]).expect("depth map").color(),
+            image::ColorType::L16
+        );
     }
 
     #[test]
@@ -459,7 +635,7 @@ mod tests {
 
         let result = run(spec, &mut models, &input, &output);
 
-        assert!(matches!(result, Err(PipelineError::OutputCollision(_))));
+        assert!(matches!(result, Err(PipelineError::DuplicateOutput(_))));
     }
 
     #[test]
@@ -490,5 +666,225 @@ mod tests {
             image::open(&output).expect("jpeg").color(),
             image::ColorType::Rgb8
         );
+    }
+
+    #[test]
+    fn fail_policy_checks_side_outputs_before_any_step_runs() {
+        let dir = TempDir::new().expect("temp dir");
+        let input = write_input(&dir, 4, 4);
+        let output = dir.path().join("result.png");
+        let side = dir.path().join("result_saved.png");
+        fs::write(&side, b"existing").expect("existing output");
+        let spec =
+            PipelineSpec::from_json(r#"{"version":1,"steps":[{"task":"save","suffix":"_saved"}]}"#)
+                .expect("valid spec");
+        let mut models = FakeModels::default();
+        let chat = FakeChat::replying("unused");
+        let mut events = Vec::new();
+
+        let result = Pipeline::new(&spec, &mut models, &chat).run_with(
+            &input,
+            &output,
+            OnExists::Fail,
+            &mut |event| events.push(event),
+        );
+
+        assert!(matches!(result, Err(PipelineError::OutputCollision(path)) if path == side));
+        assert!(!output.exists());
+        assert_eq!(fs::read(&side).expect("unchanged"), b"existing");
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn increment_policy_uses_one_stem_for_final_and_side_outputs() {
+        let dir = TempDir::new().expect("temp dir");
+        let input = write_input(&dir, 4, 4);
+        let output = dir.path().join("result.png");
+        fs::write(dir.path().join("result_saved.png"), b"existing").expect("existing side");
+        let spec =
+            PipelineSpec::from_json(r#"{"version":1,"steps":[{"task":"save","suffix":"_saved"}]}"#)
+                .expect("valid spec");
+        let mut models = FakeModels::default();
+        let chat = FakeChat::replying("unused");
+        let mut events = Vec::new();
+
+        let report = Pipeline::new(&spec, &mut models, &chat)
+            .run_with(&input, &output, OnExists::Increment, &mut |event| {
+                events.push(event)
+            })
+            .expect("incremented run");
+
+        assert_eq!(
+            file_names(&report),
+            vec!["result_2_saved.png", "result_2.png"]
+        );
+        assert_eq!(
+            fs::read(dir.path().join("result_saved.png")).expect("original side"),
+            b"existing"
+        );
+        assert!(matches!(
+            events.first(),
+            Some(RunEvent::JobStarted { steps: 1, .. })
+        ));
+        assert!(matches!(
+            events.get(1),
+            Some(RunEvent::StepStarted { index: 0, .. })
+        ));
+        assert!(matches!(
+            events.get(2),
+            Some(RunEvent::StepFinished { index: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn increment_policy_renames_outputs_when_the_input_occupies_the_requested_name() {
+        let dir = TempDir::new().expect("temp dir");
+        let input = write_input(&dir, 4, 4);
+        let original = fs::read(&input).expect("original input");
+        let spec =
+            PipelineSpec::from_json(r#"{"version":1,"steps":[{"task":"save","suffix":"_saved"}]}"#)
+                .expect("valid spec");
+        let mut models = FakeModels::default();
+        let chat = FakeChat::replying("unused");
+
+        let report = Pipeline::new(&spec, &mut models, &chat)
+            .run_with(&input, &input, OnExists::Increment, &mut |_| {})
+            .expect("incremented run");
+
+        assert_eq!(
+            file_names(&report),
+            vec!["input_2_saved.png", "input_2.png"]
+        );
+        assert_eq!(fs::read(&input).expect("unchanged input"), original);
+    }
+
+    #[test]
+    fn depth_outputs_share_the_incremented_stem_when_the_input_is_in_the_output_folder() {
+        let dir = TempDir::new().expect("temp dir");
+        let input = write_input(&dir, 4, 4);
+        let spec = PipelineSpec::from_json(r#"{"version":1,"steps":[{"task":"estimate_depth"}]}"#)
+            .expect("valid spec");
+        let mut claimed = HashSet::new();
+
+        let outputs = OutputSet::new(&input, &input, &spec, &mut claimed, OnExists::Increment)
+            .expect("planned outputs");
+
+        assert_eq!(outputs.final_output, dir.path().join("input_2.png"));
+        assert!(
+            outputs
+                .claimed
+                .contains(&dir.path().join("input_2_depth.png"))
+        );
+        assert!(!outputs.claimed.contains(&input));
+    }
+
+    #[test]
+    fn overwrite_policy_still_refuses_to_replace_the_input() {
+        let dir = TempDir::new().expect("temp dir");
+        let input = write_input(&dir, 4, 4);
+        let original = fs::read(&input).expect("original input");
+        let spec = PipelineSpec::from_json(r#"{"version":1,"steps":[]}"#).expect("valid spec");
+        let mut models = FakeModels::default();
+        let chat = FakeChat::replying("unused");
+
+        let result = Pipeline::new(&spec, &mut models, &chat).run_with(
+            &input,
+            &input,
+            OnExists::Overwrite,
+            &mut |_| {},
+        );
+
+        assert!(matches!(result, Err(PipelineError::OutputCollision(_))));
+        assert_eq!(fs::read(&input).expect("unchanged input"), original);
+    }
+
+    #[test]
+    fn overwrite_policy_replaces_existing_output() {
+        let dir = TempDir::new().expect("temp dir");
+        let input = write_input(&dir, 4, 4);
+        let output = dir.path().join("result.png");
+        fs::write(&output, b"old").expect("old output");
+        let spec = PipelineSpec::from_json(r#"{"version":1,"steps":[]}"#).expect("valid spec");
+        let mut models = FakeModels::default();
+        let chat = FakeChat::replying("unused");
+
+        Pipeline::new(&spec, &mut models, &chat)
+            .run_with(&input, &output, OnExists::Overwrite, &mut |_| {})
+            .expect("overwrite run");
+
+        assert!(image::open(&output).is_ok());
+    }
+
+    #[test]
+    fn overwrite_policy_replaces_existing_side_output() {
+        let dir = TempDir::new().expect("temp dir");
+        let input = write_input(&dir, 4, 4);
+        let output = dir.path().join("result.png");
+        let side = dir.path().join("result_saved.png");
+        fs::write(&side, b"old").expect("old side output");
+        let spec =
+            PipelineSpec::from_json(r#"{"version":1,"steps":[{"task":"save","suffix":"_saved"}]}"#)
+                .expect("valid spec");
+        let mut models = FakeModels::default();
+        let chat = FakeChat::replying("unused");
+
+        Pipeline::new(&spec, &mut models, &chat)
+            .run_with(&input, &output, OnExists::Overwrite, &mut |_| {})
+            .expect("overwrite run");
+
+        assert!(image::open(&side).is_ok());
+        assert!(image::open(&output).is_ok());
+    }
+
+    #[test]
+    fn failed_step_leaves_no_partial_final_output_or_staging_file() {
+        let dir = TempDir::new().expect("temp dir");
+        let input = write_input(&dir, 4, 4);
+        let output = dir.path().join("result.png");
+        let mut models = FakeModels::default();
+
+        let result = run(
+            r#"{"version":1,"steps":[{"task":"crop","x":3,"y":3,"width":4,"height":4}]}"#,
+            &mut models,
+            &input,
+            &output,
+        );
+
+        assert!(result.is_err());
+        assert_eq!(fs::read_dir(dir.path()).expect("dir").count(), 1);
+    }
+
+    #[test]
+    fn failed_output_write_removes_staging_file() {
+        let dir = TempDir::new().expect("temp dir");
+        let output = dir.path().join("result.png");
+
+        let result = save_output(&output, OnExists::Fail, |staging| {
+            fs::write(staging, b"partial").expect("write partial output");
+            Err(PipelineError::OutputCollision(staging.to_path_buf()))
+        });
+
+        assert!(result.is_err());
+        assert!(!output.exists());
+        assert_eq!(fs::read_dir(dir.path()).expect("dir").count(), 0);
+    }
+
+    #[test]
+    fn events_serialize_with_stable_protocol_names() {
+        let started = serde_json::to_value(RunEvent::JobStarted {
+            input: PathBuf::from("page.png"),
+            steps: 2,
+        })
+        .expect("serialize start");
+        let failed = serde_json::to_value(RunEvent::JobFailed {
+            input: PathBuf::from("page.png"),
+            error: String::from("missing model"),
+        })
+        .expect("serialize failure");
+
+        assert_eq!(started["event"], "job_started");
+        assert_eq!(started["steps"], 2);
+        assert_eq!(failed["event"], "job_failed");
+        assert_eq!(failed["error"], "missing model");
     }
 }

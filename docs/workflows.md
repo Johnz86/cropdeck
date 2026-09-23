@@ -141,6 +141,8 @@ the File menu, so the table describes a fresh installation rather than a fixed m
 | Space + pointer drag or middle drag | Pan the document |
 | Ctrl + C | Copy the current crop to the system clipboard |
 | Ctrl + Shift + R | Reveal the last export in the file manager |
+| Ctrl + P | Choose a quick pipeline, then run it on the last export or chosen files |
+| Ctrl + Shift + P | Open Pipelines |
 
 ## Keyboard shortcuts
 
@@ -177,3 +179,49 @@ desktop without either still exports normally; only the reveal is reported as fa
 ## Output behavior
 
 Exports can retain the crop's source dimensions or resize to configured output dimensions. Naming templates support source and crop information, and collision resolution creates a new filename instead of replacing an existing export. Completed crops remain visible as indexed history overlays during the current source session.
+
+## Pipelines
+
+Open File, Pipelines, Configure or press Ctrl + Shift + P to edit pipelines. New starts an empty
+definition, and From template copies a bundled example. Each pipeline has a stable name, an
+optional After each export trigger, an output directory, and ordered steps. A completed export
+triggers the enabled pipelines in their list order; a failed export triggers none. Manual runs are
+always available. Press Ctrl + P to open the centered pipeline picker, use Up and Down to choose,
+and press Enter to arm it. Play and Stop icons then appear beside Capture. Play or another Ctrl + P
+runs the armed pipeline on the last export; if no export exists, it opens a file picker. Stop clears
+the quick selection without cancelling jobs already running. File, Pipelines lists all definitions
+and has Configure first and Run on files last. Run on files always opens a file picker, even when
+an export exists.
+
+An unset pipeline output folder inherits Settings, Destination when that crop destination is set.
+This also applies to a newly created pipeline and follows later destination changes. A pipeline
+with its own folder ignores those changes. Without either destination, outputs use a fixed,
+name-derived subfolder beside the input. Re-running increments the output stem rather than
+replacing an earlier result. When After each export is enabled for
+JPEG or WebP, the modal notes that the pipeline receives that lossy file and that PNG preserves
+quality.
+
+The Pipelines modal describes the selected program in the background and builds its step editor
+from the reported task catalog. Add step groups tasks by effect. Select a row to edit its fields,
+disable it temporarily without losing settings, move it with the drag handle or Up and Down, or
+remove it. Reset removes an optional override so the program's default applies again. An unknown
+task remains in the definition with its settings intact but is read-only and fails validation.
+The final working image is saved automatically. Save snapshot writes an additional image at that
+step; an empty suffix uses `_snapshot` so it cannot name the final output.
+The modal validates the document after edits. Download models enters the same queue as runs, so a
+download cannot race a job that uses the model. Import document reads a JSON pipeline document;
+Export document writes the enabled steps as a runnable document. Both use native file dialogs.
+
+CropDeck looks for the bundled `cropdeck-pipeline` beside the application executable and then on
+`PATH`. It is built separately with `cargo build --release -p cropdeck-pipeline` and is not yet in
+release archives. Other protocol-1 executables can supply their own catalog and templates.
+Command programs instead take an executable and one argument per line. The tokens `{input}`,
+`{input_stem}`, and `{output_dir}` are substituted within each argument without a shell. A command
+program controls its own writes, so CropDeck cannot guarantee that it will avoid overwriting files.
+
+The footer shows running and waiting jobs. Click it to see step or download progress, cancel one
+job, remove waiting jobs, pause new starts, clear the queue, and inspect the last 50 outcomes.
+Reveal opens a protocol job's first output; a completed command job can open its output folder.
+Only one pipeline process runs at a time. Closing the window with work pending asks whether to
+quit and cancel it or keep running. Pipeline failures appear in the queue and status message but
+never remove an export, its history entry, or the last-export target.

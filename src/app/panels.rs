@@ -5,9 +5,11 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, FontId, text::LayoutJob};
 
 use crate::config::{RecentSource, SourceKind};
+use crate::pipelines::PipelineId;
 use crate::shortcuts::ShortcutAction;
 
 use super::format_bar::{FormatBarDensity, bar_button, file_tile};
+use super::icons::CROP;
 use super::workspace::{ZOOM_FACTOR, ZoomMode};
 use super::{CropDeckApp, StatusLevel, StatusMessage, display_file_name};
 
@@ -78,6 +80,10 @@ pub(super) enum SourceAction {
     ClearRecent,
     Settings,
     Shortcuts,
+    Pipelines,
+    ArmPipeline(PipelineId),
+    RunPipelineFiles,
+    CopyCrop,
     About,
 }
 
@@ -96,7 +102,7 @@ impl CropDeckApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let capture = ui.add_enabled(
                         self.source.is_some(),
-                        bar_button(egui::RichText::new("Capture").strong())
+                        bar_button(egui::RichText::new(CROP).size(20.0))
                             .shortcut_text(
                                 self.config
                                     .shortcuts()
@@ -110,18 +116,7 @@ impl CropDeckApp {
                     {
                         self.capture_and_advance();
                     }
-                    if ui
-                        .add_enabled(
-                            self.can_copy_crop(),
-                            bar_button("Copy").shortcut_text(
-                                self.config.shortcuts().display(ShortcutAction::CopyCrop),
-                            ),
-                        )
-                        .on_hover_text("Copy the crop to the clipboard")
-                        .clicked()
-                    {
-                        self.copy_crop();
-                    }
+                    self.pipeline_controls(ui);
                 });
             });
         });
@@ -139,6 +134,10 @@ impl CropDeckApp {
             }
             SourceAction::Settings => self.settings_open = true,
             SourceAction::Shortcuts => self.shortcut_editor.open(),
+            SourceAction::Pipelines => self.pipeline_dialog_open = true,
+            SourceAction::ArmPipeline(id) => self.arm_quick_pipeline(id),
+            SourceAction::RunPipelineFiles => self.run_files_for_quick_pipeline(),
+            SourceAction::CopyCrop => self.copy_crop(),
             SourceAction::About => self.about_open = true,
         }
     }
@@ -175,6 +174,56 @@ impl CropDeckApp {
                     action = Some(recent_action);
                 }
             });
+            ui.menu_button("Pipelines", |ui| {
+                if ui
+                    .add(
+                        egui::Button::new("Configure...").shortcut_text(
+                            self.config
+                                .shortcuts()
+                                .display(ShortcutAction::OpenPipelines),
+                        ),
+                    )
+                    .clicked()
+                {
+                    action = Some(SourceAction::Pipelines);
+                }
+                ui.separator();
+                if self.config.pipelines().definitions.is_empty() {
+                    ui.add_enabled(false, egui::Button::new("No pipelines configured"));
+                } else {
+                    for definition in &self.config.pipelines().definitions {
+                        if ui
+                            .selectable_label(
+                                self.quick_pipeline == Some(definition.id),
+                                &definition.name,
+                            )
+                            .clicked()
+                        {
+                            action = Some(SourceAction::ArmPipeline(definition.id));
+                        }
+                    }
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(
+                        !self.config.pipelines().definitions.is_empty(),
+                        egui::Button::new("Run on files..."),
+                    )
+                    .clicked()
+                {
+                    action = Some(SourceAction::RunPipelineFiles);
+                }
+            });
+            if ui
+                .add_enabled(
+                    self.can_copy_crop(),
+                    egui::Button::new("Copy crop")
+                        .shortcut_text(self.config.shortcuts().display(ShortcutAction::CopyCrop)),
+                )
+                .clicked()
+            {
+                action = Some(SourceAction::CopyCrop);
+            }
             ui.separator();
             if ui
                 .add(
@@ -308,6 +357,7 @@ impl CropDeckApp {
                 if !self.workspace.history.is_empty() {
                     ui.label(format!("captured {}", self.workspace.history.len()));
                 }
+                self.pipeline_indicator(ui);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.source.is_some() {
                         let zoom_in_hint = hint(

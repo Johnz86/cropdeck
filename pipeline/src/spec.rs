@@ -3,6 +3,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::assets::ModelAsset;
+use crate::catalog::TaskKind;
 use crate::error::PipelineError;
 use crate::geometry::BoundingBox;
 use crate::tasks::background::RemoveBackgroundStep;
@@ -52,15 +53,19 @@ pub(crate) enum Step {
 
 impl Step {
     pub(crate) const fn name(&self) -> &'static str {
+        self.kind().name()
+    }
+
+    const fn kind(&self) -> TaskKind {
         match self {
-            Self::Crop(_) => "crop",
-            Self::RemoveBackground(_) => "remove_background",
-            Self::Trim(_) => "trim",
-            Self::Upscale(_) => "upscale",
-            Self::Resize(_) => "resize",
-            Self::EstimateDepth(_) => "estimate_depth",
-            Self::Transcribe(_) => "transcribe",
-            Self::Save(_) => "save",
+            Self::Crop(_) => TaskKind::Crop,
+            Self::RemoveBackground(_) => TaskKind::RemoveBackground,
+            Self::Trim(_) => TaskKind::Trim,
+            Self::Upscale(_) => TaskKind::Upscale,
+            Self::Resize(_) => TaskKind::Resize,
+            Self::EstimateDepth(_) => TaskKind::EstimateDepth,
+            Self::Transcribe(_) => TaskKind::Transcribe,
+            Self::Save(_) => TaskKind::Save,
         }
     }
 
@@ -91,14 +96,28 @@ impl TrimStep {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub(crate) struct SaveStep {
     suffix: String,
 }
 
+pub(crate) const DEFAULT_SAVE_SUFFIX: &str = "_snapshot";
+
+impl Default for SaveStep {
+    fn default() -> Self {
+        Self {
+            suffix: String::from(DEFAULT_SAVE_SUFFIX),
+        }
+    }
+}
+
 impl SaveStep {
     pub(crate) fn suffix(&self) -> &str {
-        &self.suffix
+        if self.suffix.is_empty() {
+            DEFAULT_SAVE_SUFFIX
+        } else {
+            &self.suffix
+        }
     }
 }
 
@@ -200,13 +219,31 @@ mod tests {
         assert!(
             PipelineSpec::from_json(r#"{"version":1,"steps":[{"task":"trim","pad":1}]}"#).is_err()
         );
-        assert!(PipelineSpec::from_json(r#"{"version":1,"steps":[{"task":"save"}]}"#).is_err());
+        assert!(PipelineSpec::from_json(r#"{"version":1,"steps":[{"task":"save"}]}"#).is_ok());
         assert!(
             PipelineSpec::from_json(
                 r#"{"version":1,"steps":[{"task":"upscale","model":"unknown"}]}"#
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn empty_save_suffix_uses_a_safe_snapshot_name() {
+        let spec = PipelineSpec::from_json(
+            r#"{"version":1,"steps":[{"task":"estimate_depth"},{"task":"save","suffix":""}]}"#,
+        )
+        .expect("legacy save step parses");
+
+        assert!(matches!(&spec.steps()[1], Step::Save(step) if step.suffix() == "_snapshot"));
+    }
+
+    #[test]
+    fn omitted_save_suffix_uses_the_snapshot_default() {
+        let spec = PipelineSpec::from_json(r#"{"version":1,"steps":[{"task":"save"}]}"#)
+            .expect("save step parses");
+
+        assert!(matches!(&spec.steps()[0], Step::Save(step) if step.suffix() == "_snapshot"));
     }
 
     #[test]

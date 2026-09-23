@@ -17,7 +17,8 @@ CropDeck is a desktop application for crop extraction. It keeps crop geometry in
 - Half-resolution display copy for zoomed-out views of very wide sources.
 - Non-blocking PNG, JPEG, and lossy WebP export with collision-safe filenames.
 - Clipboard copy of the current crop and file manager reveal of the last export on Windows and Linux.
-- Local configuration and fully offline operation with no accounts or telemetry.
+- Optional, sequential post-processing pipelines after export or on demand, with a catalog-driven editor and a live run queue.
+- Local configuration and offline core operation with no accounts or telemetry.
 
 ## Supported formats
 
@@ -60,6 +61,16 @@ capture. The complete control reference, detailed workflows, and practical examp
 
 The Performance section in Settings controls the decoded image cache from 128 MiB to 16 GiB. Its
 default is 1 GiB.
+
+Pipelines are disabled until configured. Open File, Pipelines, Configure to create one, select
+tasks and a trigger, or configure an external command. Ctrl+P opens a central pipeline picker;
+after choosing one, the toolbar shows Play and Stop icons. Play or Ctrl+P processes the last
+export, or opens a file picker when there is no export yet. Stop clears the quick selection while
+any running job continues. Pipelines without a separate output folder use the crop destination
+from Settings. The bundled `cropdeck-pipeline`
+executable must be built separately and placed beside
+CropDeck or on `PATH`; current release archives contain only the core application. External
+pipeline programs can access the network when configured, while CropDeck itself does not.
 
 ## Documentation
 

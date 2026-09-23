@@ -2,27 +2,32 @@
 
 ## Purpose and boundary
 
-CropDeck stays a lightweight native application without neural runtimes. The roadmap item for
-external post processing describes an opt in hook that passes completed exports to an external
-command. `cropdeck-pipeline` is that command. It lives in the `pipeline` workspace member, links
+CropDeck stays a lightweight native application without neural runtimes. `cropdeck-pipeline` is
+the bundled external pipeline program. It lives in the `pipeline` workspace member, links
 ONNX Runtime and an HTTP client, and never becomes a dependency of the `cropdeck` binary.
 
-The contract CropDeck will use is the command line:
+CropDeck uses protocol 1 through four commands:
 
 ```shell
-cropdeck-pipeline run --pipeline <pipeline.json> --output <file> <export>
+cropdeck-pipeline describe
+cropdeck-pipeline validate --pipeline -
+cropdeck-pipeline run --pipeline - --output <file> --on-exists increment <export>
+cropdeck-pipeline fetch --pipeline -
 ```
 
-Arguments are passed as separate values, so no shell interpolation is involved. Standard output
-carries one JSON report per finished job, standard error carries logs, and the exit code tells
-whether every job succeeded. The input export is never modified, which keeps the crop receipt
-intact when post processing fails.
+`-` reads the pipeline document from standard input. Arguments are separate values, so no shell
+interpolation is involved. `describe` reports the versioned task catalog used by CropDeck's step
+editor, and `validate` checks the document without opening models or images. `run` and `fetch`
+write JSON event lines to standard output and human-readable logs to standard error. Exit code 0
+means success, 1 means a job failed, and 2 means invalid arguments or a document. The input export
+is never modified, so pipeline failures cannot invalidate a crop receipt.
 
 ## Components
 
 | Module | Responsibility |
 | --- | --- |
 | `spec` | Deserializes and validates the versioned pipeline document into typed steps |
+| `catalog` | Describes the tasks, their editable fields, and templates from bundled examples |
 | `runner` | Executes steps in order, owns the working image, and assigns collision free output paths |
 | `tasks::background` | Segmentation model profiles, mask prediction, point selection |
 | `tasks::upscale` | Super-resolution model registry and tiled inference |
@@ -49,7 +54,7 @@ flowchart LR
     Runner -->|"transcribe"| Text["stem.txt"]
     Runner -->|"save"| Snapshot["stem_suffix.png"]
     Runner -->|"end of steps"| Final["output image"]
-    Runner --> Report["JSON report on stdout"]
+    Runner --> Events["JSON events on stdout"]
 ```
 
 The runner holds a single working image. Image steps (`crop`, `remove_background`, `trim`,
@@ -58,6 +63,13 @@ The runner holds a single working image. Image steps (`crop`, `remove_background
 reads the same working image, the order in the pipeline document is the order of effect. For
 example, a `transcribe` step before `upscale` captions the original crop, while one after
 `remove_background` captions the cutout.
+
+Before a job starts, the runner plans its final and side outputs. The default `fail` policy
+rejects any existing path; `increment` finds one free stem for all outputs, and `overwrite` is
+available only when explicitly requested. Every output is written to a temporary file in its
+destination directory and then published atomically. CropDeck always uses `increment`, so
+re-running a pipeline cannot silently replace an earlier result. Completed side outputs remain
+when a later step fails, but an incomplete output is never exposed under its final name.
 
 ## Model sessions
 

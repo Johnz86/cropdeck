@@ -1,17 +1,19 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::IsTerminal;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use clap::{ArgGroup, Args, Parser, Subcommand};
 use cropdeck_pipeline::assets::{ALL_ASSETS, ModelAsset};
-use cropdeck_pipeline::fetch::fetch_asset;
+use cropdeck_pipeline::catalog::catalog;
+use cropdeck_pipeline::fetch::{FetchEvent, fetch_asset_with};
 use cropdeck_pipeline::http::http_agent;
 use cropdeck_pipeline::inference::OnnxModelProvider;
 use cropdeck_pipeline::llm::HttpChatClient;
-use cropdeck_pipeline::runner::Pipeline;
+use cropdeck_pipeline::runner::{OnExists, Pipeline, RunEvent};
 use cropdeck_pipeline::spec::PipelineSpec;
 use tracing_subscriber::EnvFilter;
 
@@ -25,8 +27,16 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    Describe,
+    Validate(ValidateArgs),
     Run(RunArgs),
     Fetch(FetchArgs),
+}
+
+#[derive(Debug, Args)]
+struct ValidateArgs {
+    #[arg(long)]
+    pipeline: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -50,6 +60,8 @@ struct RunArgs {
     output: Option<PathBuf>,
     #[arg(long)]
     output_dir: Option<PathBuf>,
+    #[arg(long, value_enum, default_value_t = OnExists::Fail)]
+    on_exists: OnExists,
     #[arg(required = true)]
     inputs: Vec<PathBuf>,
 }
@@ -71,8 +83,30 @@ fn main() -> ExitCode {
         )
         .init();
     let result = match Cli::parse().command {
-        Command::Run(args) => run(&args),
-        Command::Fetch(args) => fetch(&args),
+        Command::Describe => describe(),
+        Command::Validate(args) => return validate(&args),
+        Command::Run(args) => {
+            let prepared = load_spec(&args.pipeline)
+                .and_then(|spec| resolve_jobs(&args).map(|jobs| (spec, jobs)));
+            let (spec, jobs) = match prepared {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    tracing::error!("{error:#}");
+                    return ExitCode::from(2);
+                }
+            };
+            run(&args, &spec, &jobs)
+        }
+        Command::Fetch(args) => {
+            let assets = match selected_assets(args.pipeline.as_deref()) {
+                Ok(assets) => assets,
+                Err(error) => {
+                    tracing::error!("{error:#}");
+                    return ExitCode::from(2);
+                }
+            };
+            fetch(&args, &assets)
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -83,18 +117,57 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: &RunArgs) -> Result<()> {
-    let spec = PipelineSpec::from_path(&args.pipeline)?;
-    let jobs = resolve_jobs(args)?;
+fn describe() -> Result<()> {
+    println!("{}", serde_json::to_string(&catalog())?);
+    Ok(())
+}
+
+fn validate(args: &ValidateArgs) -> ExitCode {
+    match load_spec(&args.pipeline) {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(error) => {
+            let message = serde_json::json!({ "error": format!("{error:#}") });
+            println!("{message}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn load_spec(path: &Path) -> Result<PipelineSpec> {
+    if path == Path::new("-") {
+        let mut text = String::new();
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .context("reading pipeline from stdin")?;
+        PipelineSpec::from_json(&text).context("invalid pipeline from stdin")
+    } else {
+        PipelineSpec::from_path(path).map_err(Into::into)
+    }
+}
+
+fn run(args: &RunArgs, spec: &PipelineSpec, jobs: &[(PathBuf, PathBuf)]) -> Result<()> {
     let mut models = OnnxModelProvider::new(args.models.path.clone());
     let chat = HttpChatClient::new();
-    let mut pipeline = Pipeline::new(&spec, &mut models, &chat);
+    let mut pipeline = Pipeline::new(spec, &mut models, &chat);
     let mut failures = 0usize;
-    for (input, output) in &jobs {
-        match pipeline.run(input, output) {
-            Ok(report) => println!("{}", serde_json::to_string(&report)?),
+    for (input, output) in jobs {
+        let mut emit = |event: RunEvent| {
+            if let Ok(line) = serde_json::to_string(&event) {
+                println!("{line}");
+            }
+        };
+        match pipeline.run_with(input, output, args.on_exists, &mut emit) {
+            Ok(report) => emit(RunEvent::JobFinished {
+                input: report.input,
+                outputs: report.outputs,
+                elapsed_ms: report.elapsed_ms,
+            }),
             Err(error) => {
                 failures += 1;
+                emit(RunEvent::JobFailed {
+                    input: input.clone(),
+                    error: format!("{error:#}"),
+                });
                 tracing::error!(input = %input.display(), "{:#}", anyhow::Error::from(error));
             }
         }
@@ -136,15 +209,27 @@ fn output_in(directory: &Path, input: &Path) -> Result<PathBuf> {
     Ok(directory.join(format!("{}.png", stem.to_string_lossy())))
 }
 
-fn fetch(args: &FetchArgs) -> Result<()> {
-    let assets: Cow<'_, [&ModelAsset]> = match &args.pipeline {
-        Some(path) => Cow::Owned(PipelineSpec::from_path(path)?.required_assets()),
-        None => Cow::Borrowed(ALL_ASSETS),
-    };
+fn selected_assets(path: Option<&Path>) -> Result<Cow<'static, [&'static ModelAsset]>> {
+    match path {
+        Some(path) => Ok(Cow::Owned(load_spec(path)?.required_assets())),
+        None => Ok(Cow::Borrowed(ALL_ASSETS)),
+    }
+}
+
+fn fetch(args: &FetchArgs, assets: &[&'static ModelAsset]) -> Result<()> {
     let agent = http_agent();
     for &asset in assets.iter() {
-        let outcome = fetch_asset(&agent, &args.models.path, asset)
-            .with_context(|| format!("failed to fetch model {}", asset.name))?;
+        let outcome = fetch_asset_with(
+            &agent,
+            &args.models.path,
+            asset,
+            &mut |event: FetchEvent| {
+                if let Ok(line) = serde_json::to_string(&event) {
+                    println!("{line}");
+                }
+            },
+        )
+        .with_context(|| format!("failed to fetch model {}", asset.name))?;
         tracing::info!(model = asset.name, ?outcome, "model ready");
     }
     Ok(())
@@ -162,6 +247,7 @@ mod tests {
             },
             output: output.map(PathBuf::from),
             output_dir: output_dir.map(PathBuf::from),
+            on_exists: OnExists::Fail,
             inputs: inputs.iter().map(PathBuf::from).collect(),
         }
     }

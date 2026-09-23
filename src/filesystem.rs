@@ -49,6 +49,15 @@ pub enum DialogKind {
     ExportDestination,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipelineDialogKind {
+    RunFiles,
+    Executable,
+    OutputDirectory,
+    Import,
+    Export,
+}
+
 #[derive(Debug)]
 pub enum FilesystemEvent {
     ScanBatch {
@@ -71,6 +80,18 @@ pub enum FilesystemEvent {
     DialogClosed {
         kind: DialogKind,
         path: Option<PathBuf>,
+    },
+    PipelineDialogClosed {
+        kind: PipelineDialogKind,
+        paths: Vec<PathBuf>,
+    },
+    PipelineDocumentRead {
+        path: PathBuf,
+        result: Result<String, std::io::Error>,
+    },
+    PipelineDocumentWritten {
+        path: PathBuf,
+        result: Result<(), std::io::Error>,
     },
     Revealed {
         path: PathBuf,
@@ -232,6 +253,92 @@ impl FilesystemService {
             .map_err(FilesystemError::SpawnWorker)
     }
 
+    pub fn open_pipeline_dialog(&self, kind: PipelineDialogKind) -> Result<(), FilesystemError> {
+        let events = self
+            .event_sender
+            .as_ref()
+            .ok_or(FilesystemError::WorkersStopped)?
+            .clone();
+        let repaint = self.repaint.clone();
+        thread::Builder::new()
+            .name(String::from("cropdeck-pipeline-dialog"))
+            .spawn(move || {
+                let paths = match kind {
+                    PipelineDialogKind::RunFiles => rfd::FileDialog::new()
+                        .add_filter("Images", &["jpg", "jpeg", "png", "webp"])
+                        .pick_files()
+                        .unwrap_or_default(),
+                    PipelineDialogKind::Executable | PipelineDialogKind::Import => {
+                        rfd::FileDialog::new().pick_file().into_iter().collect()
+                    }
+                    PipelineDialogKind::OutputDirectory => {
+                        rfd::FileDialog::new().pick_folder().into_iter().collect()
+                    }
+                    PipelineDialogKind::Export => rfd::FileDialog::new()
+                        .set_file_name("pipeline.json")
+                        .save_file()
+                        .into_iter()
+                        .collect(),
+                };
+                if events
+                    .send(FilesystemEvent::PipelineDialogClosed { kind, paths })
+                    .is_ok()
+                {
+                    repaint.request_repaint();
+                }
+            })
+            .map(|_handle| ())
+            .map_err(FilesystemError::SpawnWorker)
+    }
+
+    pub fn read_pipeline_document(&self, path: PathBuf) -> Result<(), FilesystemError> {
+        let events = self
+            .event_sender
+            .as_ref()
+            .ok_or(FilesystemError::WorkersStopped)?
+            .clone();
+        let repaint = self.repaint.clone();
+        thread::Builder::new()
+            .name(String::from("cropdeck-pipeline-import"))
+            .spawn(move || {
+                let result = fs::read_to_string(&path);
+                if events
+                    .send(FilesystemEvent::PipelineDocumentRead { path, result })
+                    .is_ok()
+                {
+                    repaint.request_repaint();
+                }
+            })
+            .map(|_handle| ())
+            .map_err(FilesystemError::SpawnWorker)
+    }
+
+    pub fn write_pipeline_document(
+        &self,
+        path: PathBuf,
+        document: String,
+    ) -> Result<(), FilesystemError> {
+        let events = self
+            .event_sender
+            .as_ref()
+            .ok_or(FilesystemError::WorkersStopped)?
+            .clone();
+        let repaint = self.repaint.clone();
+        thread::Builder::new()
+            .name(String::from("cropdeck-pipeline-export"))
+            .spawn(move || {
+                let result = fs::write(&path, document);
+                if events
+                    .send(FilesystemEvent::PipelineDocumentWritten { path, result })
+                    .is_ok()
+                {
+                    repaint.request_repaint();
+                }
+            })
+            .map(|_handle| ())
+            .map_err(FilesystemError::SpawnWorker)
+    }
+
     pub fn reveal(&self, path: PathBuf) -> Result<(), FilesystemError> {
         let events = self
             .event_sender
@@ -243,6 +350,28 @@ impl FilesystemService {
             .name(String::from("cropdeck-fs-reveal"))
             .spawn(move || {
                 let outcome = file_manager::reveal(&path);
+                if events
+                    .send(FilesystemEvent::Revealed { path, outcome })
+                    .is_ok()
+                {
+                    repaint.request_repaint();
+                }
+            })
+            .map(|_handle| ())
+            .map_err(FilesystemError::SpawnWorker)
+    }
+
+    pub fn open_directory(&self, path: PathBuf) -> Result<(), FilesystemError> {
+        let events = self
+            .event_sender
+            .as_ref()
+            .ok_or(FilesystemError::WorkersStopped)?
+            .clone();
+        let repaint = self.repaint.clone();
+        thread::Builder::new()
+            .name(String::from("cropdeck-fs-open-directory"))
+            .spawn(move || {
+                let outcome = file_manager::open_directory(&path);
                 if events
                     .send(FilesystemEvent::Revealed { path, outcome })
                     .is_ok()

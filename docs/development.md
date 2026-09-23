@@ -25,7 +25,11 @@ it with egui at startup; format_bar.rs draws the docked ratio chips, catalog
 picker, and custom fields; dialogs.rs draws the settings and about modals, including the editable source and destination path
 rows; path_field.rs normalizes typed or pasted paths and resolves them against probe results;
 workspace.rs owns zoom and workspace state, the central panel, the launcher, and overlay painting;
-interaction.rs handles pointer drag, panning, wheel resize, and magnetic snapping.
+interaction.rs handles pointer drag, panning, wheel resize, and magnetic snapping. pipeline_runs.rs
+dispatches export and manual triggers and draws the quick-run picker, toolbar controls, queue
+indicator, and popover;
+pipeline_dialog.rs draws the Pipelines modal and handles program descriptions, validation, and
+file dialogs; pipeline_form.rs renders task fields from a program catalog.
 
 Source space crop geometry and snap ladders are in src/crop.rs. Catalog parsing, validation,
 orientation grouping, and tier derivation are in src/presets.rs. Viewport transforms, visible-tile
@@ -40,6 +44,11 @@ validation are in src/export.rs; its crop_pixels is the single source of exporte
 pixels. Clipboard image writing runs on the worker in src/clipboard.rs, and the platform reveal
 commands are built in src/file_manager.rs. The ratio catalog and tier sizes are constants in src/presets.rs;
 every preset dimension is derived from a tier's longest side and the ratio, never stored.
+
+Pipeline definitions, trigger dispatch, argument token substitution, the catalog client, the
+single run queue, and the short-lived program service live in src/pipelines/. The external
+cropdeck-pipeline workspace member owns task parsing, catalog descriptors, model downloads, and
+atomic output writing. The application never links that crate.
 
 Developer tooling that is not part of the application lives in the xtask crate, a workspace member
 that is excluded from the default build. screenshot.rs owns its arguments, capture verification,
@@ -86,6 +95,14 @@ WorkspaceState retains that effective ratio so continued resizing does not jump 
 nominal shape. Export requests clone the shared source reference and enter an unbounded single
 worker queue, so a capture is never rejected.
 
+A successful export receipt dispatches configured After export pipelines without delaying the
+export worker. The pipeline run queue accepts jobs in first-in, first-out order and starts only one
+external program at a time. The separate program service describes programs, checks executable
+availability, and validates documents for the modal. Both workers send events back to egui and
+request a repaint. Pipeline definitions are snapshots when queued; protocol documents are shared
+across jobs of one revision. The filesystem service owns import and export document operations and
+native pipeline file pickers.
+
 ## Required invariants
 
 Crop coordinates and dimensions remain in source pixels. Viewport zoom and window resizing must
@@ -113,6 +130,14 @@ previously discarded the crop, its history entry, and the advance together while
 identifier. Queue memory is bounded in practice because crops from one page share one reference
 counted source.
 
+At most one pipeline run or model download process exists at a time. The pipeline queue is
+unbounded, first in, first out, and starts the next job only after the previous child has exited
+and its pipes have drained. Pausing stops new starts but does not interrupt the active job;
+cancellation kills it. Pipeline processes receive separate argument values and protocol documents
+on standard input, without shell interpolation. Process spawn, read, wait, and kill remain on the
+queue and program-service workers, never in an egui frame. A pipeline started by CropDeck passes
+the no-overwrite increment policy, and pipeline failures never alter exports or receipts.
+
 A queue that grows during a scan must keep the displayed image in place; only its reported position
 may change. Output creation must refuse silent overwrite, and the atomic create-new open is that
 guard, not the name resolution probe that precedes it. Configuration replacement must remain atomic
@@ -123,8 +148,10 @@ GPU residency must stay bounded by the visible region rather than source height,
 pixels must never depend on the display copy.
 
 The application remains offline. New network services, telemetry, or large runtime dependencies
-require an explicit product decision. The only external processes are the file manager commands in
-src/file_manager.rs, which are spawned with separate arguments and never through a shell.
+require an explicit product decision. External processes are the file manager commands in
+src/file_manager.rs and the configured pipeline programs. All are spawned with separate arguments
+and never through a shell. CropDeck never links the pipeline crate or its runtimes and makes no
+network requests itself; a user-configured pipeline program may use the network.
 
 Clipboard and reveal actions are explicit and optional. Neither may change export behavior: a
 failed copy or a desktop with no file manager reports a status message and nothing else.
@@ -143,6 +170,12 @@ Keep the src/app/ modules focused on orchestration and interaction, each on one 
 900 lines. Extract reusable domain behavior before duplicating it in widgets or event handlers.
 Preserve user changes in a dirty worktree and give parallel agents exclusive file ownership or a
 read only review task.
+
+Pipeline protocol and task descriptors belong in pipeline/src/, with catalog/parser sync and
+output-collision tests. Definition, dispatch, process service, and queue behavior belong in
+src/pipelines/ and require fake-process tests. The modal and queue presentation belong in
+src/app/pipeline_dialog.rs, pipeline_form.rs, and pipeline_runs.rs. Program operations and native
+file pickers must not migrate into egui frame code.
 
 Crop placement geometry belongs on CropRect in crop.rs. src/app/shortcuts.rs and
 src/app/interaction.rs map keyboard and pointer input to that geometry and update only interaction
