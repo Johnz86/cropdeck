@@ -33,7 +33,7 @@ is never modified, so pipeline failures cannot invalidate a crop receipt.
 | `tasks::upscale` | Super-resolution model registry and tiled inference |
 | `tasks::resize` | Fit, fill, and stretch resampling |
 | `tasks::depth` | Depth model registry, patch aligned input sizing, 16-bit quantization |
-| `tasks::transcribe` | Builds vision chat requests from the working image |
+| `tasks::transcribe` | Builds vision chat requests from the working image, with an optional JSON schema for structured replies |
 | `inference` | Tensor type, NCHW packing, the `InferenceSession` and `ModelProvider` traits, and the cached ONNX Runtime provider |
 | `llm` | OpenAI compatible chat completion types and the `ChatClient` trait with its HTTP implementation |
 | `assets` | Registry of model files with download URLs, sizes, and SHA-256 checksums |
@@ -51,7 +51,7 @@ flowchart LR
     Runner -->|"image steps"| Working["working RGBA image"]
     Working --> Runner
     Runner -->|"estimate_depth"| Depth["stem_depth.png"]
-    Runner -->|"transcribe"| Text["stem.txt"]
+    Runner -->|"transcribe"| Text["stem.txt or stem.json"]
     Runner -->|"save"| Snapshot["stem_suffix.png"]
     Runner -->|"end of steps"| Final["output image"]
     Runner --> Events["JSON events on stdout"]

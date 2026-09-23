@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use ureq::Agent;
 
 use crate::error::PipelineError;
@@ -25,7 +26,22 @@ pub struct ChatRequest<'a> {
     pub max_tokens: u32,
     pub temperature: f32,
     pub reasoning_effort: ReasoningEffort,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<ResponseFormat<'a>>,
     pub stream: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ResponseFormat<'a> {
+    JsonSchema { json_schema: NamedSchema<'a> },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct NamedSchema<'a> {
+    pub name: &'a str,
+    pub strict: bool,
+    pub schema: &'a Map<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -169,17 +185,41 @@ mod tests {
             max_tokens: 64,
             temperature: 0.5,
             reasoning_effort: ReasoningEffort::Disabled,
+            response_format: None,
             stream: false,
         };
 
         let json = serde_json::to_value(&request).expect("serializes");
 
         assert_eq!(json["reasoning_effort"], "none");
+        assert!(json.get("response_format").is_none());
         assert_eq!(json["messages"][0]["content"][0]["type"], "text");
         assert_eq!(json["messages"][0]["content"][1]["type"], "image_url");
         assert_eq!(
             json["messages"][0]["content"][1]["image_url"]["url"],
             "data:image/png;base64,AAAA"
+        );
+    }
+
+    #[test]
+    fn json_schema_format_serializes_to_openai_structured_output() {
+        let schema = serde_json::json!({"type": "object"});
+        let format = ResponseFormat::JsonSchema {
+            json_schema: NamedSchema {
+                name: "caption",
+                strict: true,
+                schema: schema.as_object().expect("object schema"),
+            },
+        };
+
+        let json = serde_json::to_value(&format).expect("serializes");
+
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "json_schema",
+                "json_schema": {"name": "caption", "strict": true, "schema": {"type": "object"}}
+            })
         );
     }
 

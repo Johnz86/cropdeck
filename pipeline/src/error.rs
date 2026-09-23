@@ -105,6 +105,13 @@ pub enum PipelineError {
     #[error("language model returned no text (finish reason: {finish_reason})")]
     EmptyCompletion { finish_reason: String },
 
+    #[error("language model reply is not valid JSON, possibly cut off by max_tokens: {reply}")]
+    NonJsonCompletion {
+        reply: String,
+        #[source]
+        source: serde_json::Error,
+    },
+
     #[error("checksum of {path} is {actual}, expected {expected}")]
     ChecksumMismatch {
         path: PathBuf,

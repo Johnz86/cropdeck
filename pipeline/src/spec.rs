@@ -69,6 +69,22 @@ impl Step {
         }
     }
 
+    pub(crate) fn side_output(&self) -> Option<SideOutput<'_>> {
+        let (suffix, extension) = match self {
+            Self::Save(settings) => (settings.suffix(), None),
+            Self::EstimateDepth(settings) => (settings.output_suffix(), Some("png")),
+            Self::Transcribe(settings) => {
+                (settings.output_suffix(), Some(settings.output_extension()))
+            }
+            Self::Crop(_)
+            | Self::RemoveBackground(_)
+            | Self::Trim(_)
+            | Self::Upscale(_)
+            | Self::Resize(_) => return None,
+        };
+        Some(SideOutput { suffix, extension })
+    }
+
     pub(crate) const fn model_asset(&self) -> Option<&'static ModelAsset> {
         match self {
             Self::RemoveBackground(step) => Some(step.model().asset()),
@@ -81,6 +97,12 @@ impl Step {
             | Self::Save(_) => None,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SideOutput<'a> {
+    pub(crate) suffix: &'a str,
+    pub(crate) extension: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -252,6 +274,7 @@ mod tests {
             include_str!("../examples/isolate-and-upscale.json"),
             include_str!("../examples/dataset-sample.json"),
             include_str!("../examples/transcribe-text.json"),
+            include_str!("../examples/transcribe-comic.json"),
         ];
 
         for example in examples {

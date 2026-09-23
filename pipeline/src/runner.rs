@@ -150,7 +150,7 @@ fn apply(
         Step::Resize(settings) => resize(image, settings),
         Step::EstimateDepth(settings) => {
             let depth = estimate_depth(&image, settings, models)?;
-            let path = outputs.claim(settings.output_suffix(), Some("png"))?;
+            let path = outputs.claim(step)?;
             save_output(&path, outputs.on_exists, |temporary| {
                 save_gray16(&depth, temporary)
             })?;
@@ -158,14 +158,14 @@ fn apply(
         }
         Step::Transcribe(settings) => {
             let text = transcribe(&image, settings, chat)?;
-            let path = outputs.claim(settings.output_suffix(), Some("txt"))?;
+            let path = outputs.claim(step)?;
             save_output(&path, outputs.on_exists, |temporary| {
                 write_text(temporary, &text)
             })?;
             Ok(image)
         }
-        Step::Save(settings) => {
-            let path = outputs.claim(settings.suffix(), None)?;
+        Step::Save(_) => {
+            let path = outputs.claim(step)?;
             save_output(&path, outputs.on_exists, |temporary| {
                 save_rgba(&image, temporary)
             })?;
@@ -257,17 +257,11 @@ impl<'a> OutputSet<'a> {
             paths.extend(
                 spec.steps()
                     .iter()
-                    .filter_map(|step| match step {
-                        Step::Save(settings) => Some((settings.suffix(), extension.as_str())),
-                        Step::EstimateDepth(settings) => Some((settings.output_suffix(), "png")),
-                        Step::Transcribe(settings) => Some((settings.output_suffix(), "txt")),
-                        Step::Crop(_)
-                        | Step::RemoveBackground(_)
-                        | Step::Trim(_)
-                        | Step::Upscale(_)
-                        | Step::Resize(_) => None,
-                    })
-                    .map(|(suffix, ext)| directory.join(format!("{stem}{suffix}.{ext}"))),
+                    .filter_map(Step::side_output)
+                    .map(|output| {
+                        let ext = output.extension.unwrap_or(&extension);
+                        directory.join(format!("{stem}{}.{ext}", output.suffix))
+                    }),
             );
             let mut unique = HashSet::with_capacity(paths.len());
             let mut input_collision = None;
@@ -318,11 +312,14 @@ impl<'a> OutputSet<'a> {
         })
     }
 
-    fn claim(&mut self, suffix: &str, extension: Option<&str>) -> Result<PathBuf, PipelineError> {
-        let extension = extension.unwrap_or(&self.extension);
+    fn claim(&mut self, step: &Step) -> Result<PathBuf, PipelineError> {
+        let output = step
+            .side_output()
+            .expect("only steps with a side output claim a path");
+        let extension = output.extension.unwrap_or(&self.extension);
         let path = self
             .directory
-            .join(format!("{}{suffix}.{extension}", self.stem));
+            .join(format!("{}{}.{extension}", self.stem, output.suffix));
         if path == self.final_output {
             return Err(PipelineError::DuplicateOutput(path));
         }
@@ -503,6 +500,29 @@ mod tests {
         );
         let caption = fs::read_to_string(&report.outputs[0]).expect("caption");
         assert_eq!(caption, "a potion bottle\n");
+    }
+
+    #[test]
+    fn structured_transcribe_step_writes_json_next_to_output() {
+        let dir = TempDir::new().expect("temp dir");
+        let input = write_input(&dir, 8, 8);
+        let output = dir.path().join("result.png");
+        let spec = PipelineSpec::from_json(
+            r#"{"version":1,"steps":[
+                {"task":"transcribe","json_schema":{"type":"object"},"output_suffix":"_text"}
+            ]}"#,
+        )
+        .expect("valid spec");
+        let mut models = FakeModels::default();
+        let chat = FakeChat::replying(r#"{"lines":["Moon Potion"]}"#);
+
+        let report = Pipeline::new(&spec, &mut models, &chat)
+            .run(&input, &output)
+            .expect("pipeline succeeds");
+
+        assert_eq!(file_names(&report), vec!["result_text.json", "result.png"]);
+        let json = fs::read_to_string(&report.outputs[0]).expect("transcription");
+        assert_eq!(json, concat!(r#"{"lines":["Moon Potion"]}"#, "\n"));
     }
 
     #[test]

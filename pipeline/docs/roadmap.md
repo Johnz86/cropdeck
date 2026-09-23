@@ -49,7 +49,6 @@ only candidates until they pass the same reference validation as the current reg
 | `metadata` | JSON sidecar with the source path, crop, every step with its settings, model names and checksums, and output paths | Reproducible datasets and provenance for every generated file | Small. The runner already knows every value |
 | `pad` | Canvas extension to an exact size or aspect ratio with transparent or solid fill | Training buckets that must keep the whole subject, which `fill` would crop | Small |
 | `dedupe` | Perceptual hash (dHash or pHash) sidecar, with an optional skip when a hash was already seen in the output directory | Keeps repeated panels and near duplicates out of datasets | Needs state shared across jobs of one invocation |
-| Structured `transcribe` | `response_format` with a JSON schema in the OpenAI compatible request | Machine readable output, such as speech bubble text with reading order for comics, instead of free text | Small request change plus a schema field and JSON output |
 
 ## Comics and webtoons
 
@@ -57,7 +56,7 @@ only candidates until they pass the same reference validation as the current reg
 | --- | --- | --- | --- |
 | `detect_bubbles` | A YOLO style speech bubble detector exported to ONNX | Masks and boxes for text regions, as input for OCR, translation, or cleaning | Detector post processing with non-maximum suppression |
 | `remove_text` | LaMa inpainting (`big-lama` ONNX) over the bubble mask | Clean art for datasets and redrawing | Large model and a mask dilation policy |
-| `translate` | The existing chat client with a translation prompt over the structured transcription | Localized reading copies next to the originals | Small once structured transcription exists |
+| `translate` | The existing chat client with a translation prompt over the structured transcription | Localized reading copies next to the originals | Small, because `transcribe` already returns structured JSON with a `json_schema` |
 
 ## Engine features these tasks need
 

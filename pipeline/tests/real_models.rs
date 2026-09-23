@@ -94,6 +94,35 @@ fn transcription_reads_sheet_labels() {
 }
 
 #[test]
+#[ignore = "requires LM Studio serving google/gemma-4-26b-a4b-qat on localhost:8000"]
+fn structured_transcription_returns_schema_conforming_labels() {
+    let dir = TempDir::new().expect("temp dir");
+    let output = dir.path().join("weapons.png");
+    let spec = r#"{"version":1,"steps":[{"task":"transcribe",
+        "prompt":"List every weapon name label visible in this image verbatim.",
+        "json_schema":{"type":"object","properties":{"labels":{"type":"array",
+            "items":{"type":"string"}}},"required":["labels"],"additionalProperties":false}}]}"#;
+
+    let report = run(spec, "weapons.jpg", &output);
+
+    assert_eq!(report.outputs[0].extension(), Some("json".as_ref()));
+    let text = std::fs::read_to_string(&report.outputs[0]).expect("transcription");
+    let json: serde_json::Value = serde_json::from_str(&text).expect("json output");
+    let labels: Vec<&str> = json["labels"]
+        .as_array()
+        .expect("labels array")
+        .iter()
+        .map(|label| label.as_str().expect("string label"))
+        .collect();
+    for label in ["Axe of Wind", "Blood Moon Dagger", "Thunder Sword"] {
+        assert!(
+            labels.iter().any(|found| found.contains(label)),
+            "missing {label} in {labels:?}"
+        );
+    }
+}
+
+#[test]
 #[ignore = "requires downloaded models and the rembg reference images in pipeline/.test-asset/reference"]
 fn isnet_anime_reproduces_rembg_reference_masks() {
     let dir = TempDir::new().expect("temp dir");

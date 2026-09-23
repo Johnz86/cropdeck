@@ -1,0 +1,33 @@
+{
+    "version": 1,
+    "steps": [
+        {
+            "task": "transcribe",
+            "prompt": "Transcribe every speech bubble, thought bubble, caption box, sound effect, and sign in this comic image in reading order.",
+            "max_tokens": 4096,
+            "output_suffix": "_text",
+            "json_schema": {
+                "type": "object",
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "kind": {
+                                    "type": "string",
+                                    "enum": ["speech", "thought", "caption", "sound_effect", "sign"]
+                                },
+                                "text": { "type": "string" }
+                            },
+                            "required": ["kind", "text"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["items"],
+                "additionalProperties": false
+            }
+        }
+    ]
+}

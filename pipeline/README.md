@@ -13,7 +13,7 @@ next to the final image. Tasks can appear in any order and more than once.
 | `upscale` | Tiled 4x neural super-resolution that preserves transparency | replaces the image |
 | `resize` | High quality Lanczos downscaling in `fit`, `fill`, or `stretch` mode | replaces the image |
 | `estimate_depth` | Monocular depth estimation | `<stem>_depth.png`, 16-bit grayscale |
-| `transcribe` | Captioning or text transcription through an OpenAI compatible vision LLM | `<stem>.txt` |
+| `transcribe` | Captioning or text transcription through an OpenAI compatible vision LLM, optionally as JSON constrained by a schema | `<stem>.txt`, or `<stem>.json` with a schema |
 | `save` | Writes a snapshot of the working image | `<stem><suffix>.<ext>` |
 
 The final working image is always written to the requested output path, which must end in
@@ -99,7 +99,7 @@ Every field except `task` has a default.
 | `upscale` | `model`: `realesr_animevideov3_x4` (default) or `realesr_general_x4v3`; `tile_size`: `512`; `tile_overlap`: `24` for the anime model and `40` for the general model, at most `tile_size` |
 | `resize` | `mode`: `fit` with `width` and/or `height` and `allow_enlarge` (`false`); `fill` or `stretch` with both `width` and `height` |
 | `estimate_depth` | `model`: `depth_anything_v2_small`; `resolution`: `518`; `output_suffix`: `_depth` |
-| `transcribe` | `endpoint`: `http://localhost:8000/v1`; `model`: `google/gemma-4-26b-a4b-qat`; `prompt`: a dataset caption prompt; `system_prompt`: none; `max_tokens`: `1024`; `temperature`: `0.2`; `reasoning_effort`: `none`; `max_image_edge`: `1024` (the image is flattened onto white and sent as JPEG); `timeout_seconds`: `300`; `output_suffix`: empty |
+| `transcribe` | `endpoint`: `http://localhost:8000/v1`; `model`: `google/gemma-4-26b-a4b-qat`; `prompt`: a dataset caption prompt; `system_prompt`: none; `max_tokens`: `1024`; `temperature`: `0.2`; `reasoning_effort`: `none`; `json_schema`: none; `max_image_edge`: `1024` (the image is flattened onto white and sent as JPEG); `timeout_seconds`: `300`; `output_suffix`: empty |
 | `save` | `suffix`, default `_snapshot` |
 
 `fit` keeps the aspect ratio inside the given bounds and never enlarges unless `allow_enlarge` is
@@ -109,6 +109,15 @@ set. `fill` crops the center to the target aspect ratio and produces exactly the
 `reasoning_effort` defaults to `none` because reasoning models such as Gemma 4 otherwise spend the
 whole token budget thinking and return empty content. The pipeline reports that case as an error
 that names the finish reason.
+
+`json_schema` takes a JSON Schema object and requests structured output through the OpenAI
+compatible `response_format` field with `strict` set, which LM Studio enforces during sampling.
+The trimmed reply is then written to `<stem><output_suffix>.json` instead of a text file, and a
+reply that is not valid JSON fails the step with the reply in the error. That usually means
+`max_tokens` cut the reply off, so long structured outputs need a larger budget. The prompt should
+still describe the content that the schema asks for. Servers that implement strict mode as OpenAI
+does also require every object in the schema to set `additionalProperties` to `false` and to list
+all of its properties in `required`, as the comic example does.
 
 The final working image is saved automatically. A `save` step writes an additional snapshot, and
 an empty `save` suffix uses `_snapshot` to avoid duplicating the final image path. Two outputs of
@@ -128,6 +137,7 @@ Unix so that a shared models directory stays readable.
 | [`examples/isolate-and-upscale.json`](examples/isolate-and-upscale.json) | Pick one object by point, trim, upscale, fit to 2048 |
 | [`examples/dataset-sample.json`](examples/dataset-sample.json) | Cut out, keep a 4x master, fill to 1024, add depth and a caption |
 | [`examples/transcribe-text.json`](examples/transcribe-text.json) | Transcribe visible text with the local LLM |
+| [`examples/transcribe-comic.json`](examples/transcribe-comic.json) | Transcribe comic text as JSON items with a kind, in reading order |
 
 ## Testing
 

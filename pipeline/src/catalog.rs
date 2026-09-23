@@ -53,6 +53,7 @@ pub fn catalog() -> Value {
             template("Isolate and upscale", include_str!("../examples/isolate-and-upscale.json")),
             template("Dataset sample", include_str!("../examples/dataset-sample.json")),
             template("Transcribe text", include_str!("../examples/transcribe-text.json")),
+            template("Transcribe comic", include_str!("../examples/transcribe-comic.json")),
         ]
     })
 }
