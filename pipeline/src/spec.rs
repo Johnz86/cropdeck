@@ -1,0 +1,197 @@
+use std::path::Path;
+
+use serde::Deserialize;
+
+use crate::assets::ModelAsset;
+use crate::error::PipelineError;
+use crate::geometry::BoundingBox;
+use crate::tasks::background::RemoveBackgroundStep;
+
+const SUPPORTED_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PipelineSpec {
+    version: SpecVersion,
+    steps: Vec<Step>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "u32")]
+struct SpecVersion;
+
+impl TryFrom<u32> for SpecVersion {
+    type Error = String;
+
+    fn try_from(version: u32) -> Result<Self, Self::Error> {
+        match version {
+            SUPPORTED_VERSION => Ok(Self),
+            other => Err(format!(
+                "unsupported pipeline version {other}, expected {SUPPORTED_VERSION}"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "task", rename_all = "snake_case")]
+pub enum Step {
+    Crop(BoundingBox),
+    RemoveBackground(RemoveBackgroundStep),
+    Trim(TrimStep),
+    Save(SaveStep),
+}
+
+impl Step {
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Crop(_) => "crop",
+            Self::RemoveBackground(_) => "remove_background",
+            Self::Trim(_) => "trim",
+            Self::Save(_) => "save",
+        }
+    }
+
+    #[must_use]
+    pub const fn model_asset(&self) -> Option<&'static ModelAsset> {
+        match self {
+            Self::RemoveBackground(step) => Some(step.model().asset()),
+            Self::Crop(_) | Self::Trim(_) | Self::Save(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrimStep {
+    #[serde(default)]
+    margin: u32,
+}
+
+impl TrimStep {
+    #[must_use]
+    pub const fn margin(self) -> u32 {
+        self.margin
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveStep {
+    suffix: String,
+}
+
+impl SaveStep {
+    #[must_use]
+    pub fn suffix(&self) -> &str {
+        &self.suffix
+    }
+}
+
+impl PipelineSpec {
+    pub fn from_json(text: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(text)
+    }
+
+    pub fn from_path(path: &Path) -> Result<Self, PipelineError> {
+        let text = std::fs::read_to_string(path).map_err(|source| PipelineError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::from_json(&text).map_err(|source| PipelineError::InvalidSpec {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+
+    #[must_use]
+    pub fn steps(&self) -> &[Step] {
+        &self.steps
+    }
+
+    #[must_use]
+    pub fn required_assets(&self) -> Vec<&'static ModelAsset> {
+        let mut assets: Vec<&'static ModelAsset> = Vec::with_capacity(self.steps.len());
+        self.steps
+            .iter()
+            .filter_map(Step::model_asset)
+            .for_each(|asset| {
+                if !assets.contains(&asset) {
+                    assets.push(asset);
+                }
+            });
+        assets
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FULL_PIPELINE: &str = r#"{
+        "version": 1,
+        "steps": [
+            { "task": "crop", "x": 0, "y": 0, "width": 64, "height": 64 },
+            { "task": "remove_background", "model": "isnet_anime", "point": { "x": 3, "y": 4 } },
+            { "task": "trim", "margin": 4 },
+            { "task": "save", "suffix": "_4x" },
+            { "task": "remove_background" }
+        ]
+    }"#;
+
+    #[test]
+    fn parses_every_task_in_declared_order() {
+        let spec = PipelineSpec::from_json(FULL_PIPELINE).expect("valid pipeline");
+
+        let names: Vec<&str> = spec.steps().iter().map(Step::name).collect();
+
+        assert_eq!(
+            names,
+            vec![
+                "crop",
+                "remove_background",
+                "trim",
+                "save",
+                "remove_background",
+            ]
+        );
+    }
+
+    #[test]
+    fn required_assets_are_deduplicated_in_order() {
+        let spec = PipelineSpec::from_json(FULL_PIPELINE).expect("valid pipeline");
+
+        let names: Vec<&str> = spec
+            .required_assets()
+            .iter()
+            .map(|asset| asset.name)
+            .collect();
+
+        assert_eq!(names, vec!["isnet-anime", "birefnet-lite"]);
+    }
+
+    #[test]
+    fn rejects_unknown_versions_tasks_and_fields() {
+        assert!(PipelineSpec::from_json(r#"{"version":2,"steps":[]}"#).is_err());
+        assert!(PipelineSpec::from_json(r#"{"version":1,"steps":[{"task":"sharpen"}]}"#).is_err());
+        assert!(
+            PipelineSpec::from_json(r#"{"version":1,"steps":[{"task":"trim","pad":1}]}"#).is_err()
+        );
+        assert!(PipelineSpec::from_json(r#"{"version":1,"steps":[{"task":"save"}]}"#).is_err());
+        assert!(
+            PipelineSpec::from_json(
+                r#"{"version":1,"steps":[{"task":"upscale","model":"unknown"}]}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn empty_pipeline_is_valid() {
+        let spec = PipelineSpec::from_json(r#"{"version":1,"steps":[]}"#).expect("valid");
+
+        assert!(spec.steps().is_empty());
+        assert!(spec.required_assets().is_empty());
+    }
+}

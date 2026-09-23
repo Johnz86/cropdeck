@@ -1,45 +1,104 @@
 use std::path::PathBuf;
+
 use thiserror::Error;
+
+use crate::geometry::{BoundingBox, Dimensions, Point2D};
 
 #[derive(Debug, Error)]
 pub enum PipelineError {
-    #[error("failed to open input image from {path}: {source}")]
-    OpenInputImage {
+    #[error("failed to open image {path}")]
+    OpenImage {
         path: PathBuf,
         #[source]
         source: image::ImageError,
     },
 
-    #[error("failed to save output image to {path}: {source}")]
-    SaveOutputImage {
+    #[error("failed to save image {path}")]
+    SaveImage {
         path: PathBuf,
         #[source]
         source: image::ImageError,
     },
 
-    #[error("invalid crop coordinates: point ({x}, {y}) is outside dimensions {width}x{height}")]
-    PointOutOfBounds {
-        x: u32,
-        y: u32,
-        width: u32,
-        height: u32,
+    #[error("failed to encode image")]
+    EncodeImage(#[source] image::ImageError),
+
+    #[error("failed to access {path}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
     },
 
-    #[error("invalid tile parameters: tile size {tile_size} must exceed padding 2*{padding}")]
-    InvalidTileParameters { tile_size: u32, padding: u32 },
+    #[error("pipeline description {path} is invalid")]
+    InvalidSpec {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
 
-    #[error("bounding box computation found zero non-empty pixels")]
-    EmptyAlphaMask,
+    #[error("crop {crop:?} exceeds image dimensions {bounds:?}")]
+    CropOutOfBounds {
+        crop: BoundingBox,
+        bounds: Dimensions,
+    },
 
-    #[error("onnx runtime error: {0}")]
-    OnnxRuntime(String),
+    #[error("point {point:?} lies outside image dimensions {bounds:?}")]
+    PointOutOfBounds { point: Point2D, bounds: Dimensions },
 
-    #[error("model file not found at {0}")]
-    ModelNotFound(PathBuf),
+    #[error("no foreground was found near point {0:?}")]
+    NoForegroundAtPoint(Point2D),
 
-    #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
+    #[error("image has no visible pixels to trim to")]
+    FullyTransparent,
 
-    #[error("json parsing error: {0}")]
-    Json(#[from] serde_json::Error),
+    #[error("image has zero width or height")]
+    EmptyImage,
+
+    #[error("model file {path} is missing; run `cropdeck-pipeline fetch` to download it")]
+    ModelMissing { path: PathBuf },
+
+    #[error("model {model} produced output shape {actual:?}, expected {expected}")]
+    UnexpectedTensorShape {
+        model: &'static str,
+        expected: &'static str,
+        actual: Vec<usize>,
+    },
+
+    #[error("onnx runtime failure")]
+    Onnx(#[from] ort::Error),
+
+    #[error("image resampling failure")]
+    Resize(#[from] fast_image_resize::ResizeError),
+
+    #[error("http request to {url} failed")]
+    Http {
+        url: String,
+        #[source]
+        source: Box<ureq::Error>,
+    },
+
+    #[error("http request to {url} returned status {status}: {body}")]
+    HttpStatus {
+        url: String,
+        status: u16,
+        body: String,
+    },
+
+    #[error("checksum of {path} is {actual}, expected {expected}")]
+    ChecksumMismatch {
+        path: PathBuf,
+        expected: &'static str,
+        actual: String,
+    },
+
+    #[error("output {0} collides with the input or another output of the same job")]
+    OutputCollision(PathBuf),
+
+    #[error("download of {url} failed")]
+    Download {
+        url: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
 }
