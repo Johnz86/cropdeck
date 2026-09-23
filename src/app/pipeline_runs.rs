@@ -271,7 +271,6 @@ impl CropDeckApp {
             .any(|definition| definition.id == pipeline)
         {
             self.quick_pipeline = Some(pipeline);
-            self.config.pipelines_mut().selected = Some(pipeline);
         }
     }
 
@@ -284,7 +283,7 @@ impl CropDeckApp {
                 .iter()
                 .any(|definition| definition.id == pipeline)
         {
-            self.open_pipeline_picker(PipelineDialogKind::RunFiles, pipeline);
+            self.open_pipeline_picker(PipelineDialogKind::RunFiles, Some(pipeline));
         } else {
             self.quick_pipeline = None;
             self.open_quick_pipeline_picker(PickerIntent::RunFiles);
@@ -314,7 +313,7 @@ impl CropDeckApp {
                 inputs: vec![input],
             });
         } else {
-            self.open_pipeline_picker(PipelineDialogKind::RunFiles, pipeline);
+            self.open_pipeline_picker(PipelineDialogKind::RunFiles, Some(pipeline));
         }
     }
 

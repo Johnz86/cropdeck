@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use crate::clipboard::ClipboardService;
-use crate::config::AppConfig;
+use crate::config::{AppConfig, ConfigError};
 use crate::desktop_integration;
 use crate::export::ExportQueue;
 use crate::filesystem::{DialogKind, FilesystemService};
@@ -65,6 +65,28 @@ enum CropSizePreference {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigPersistence {
+    SaveOnExit,
+    KeepUnreadableFile,
+}
+
+fn startup_config(
+    loaded: Result<AppConfig, ConfigError>,
+    startup_errors: &mut Vec<String>,
+) -> (AppConfig, ConfigPersistence) {
+    match loaded {
+        Ok(config) => (config, ConfigPersistence::SaveOnExit),
+        Err(error) => {
+            tracing::error!("settings could not be loaded and will not be saved on exit: {error}");
+            startup_errors.push(format!(
+                "Settings could not be loaded and will not be saved this session: {error}"
+            ));
+            (AppConfig::default(), ConfigPersistence::KeepUnreadableFile)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StatusLevel {
     Info,
     Error,
@@ -96,6 +118,7 @@ impl StatusMessage {
 
 pub struct CropDeckApp {
     config: AppConfig,
+    config_persistence: ConfigPersistence,
     queue: Option<ImageQueue>,
     source: Option<SourceImage>,
     texture: Option<TiledTexture>,
@@ -145,10 +168,8 @@ impl CropDeckApp {
     pub fn new(creation_context: &eframe::CreationContext<'_>) -> Self {
         icons::install(&creation_context.egui_ctx);
         let mut startup_errors = Vec::new();
-        let config = AppConfig::load_or_default().unwrap_or_else(|error| {
-            startup_errors.push(format!("Settings could not be loaded: {error}"));
-            AppConfig::default()
-        });
+        let (config, config_persistence) =
+            startup_config(AppConfig::load_or_default(), &mut startup_errors);
         let mut startup_notice = None;
         match desktop_integration::install_for_appimage() {
             Ok(true) => startup_notice = Some("CropDeck was added to the application menu"),
@@ -212,6 +233,7 @@ impl CropDeckApp {
             pending_exports: 0,
             next_export_index: 1,
             config,
+            config_persistence,
             queue: None,
             source: None,
             texture: None,
@@ -338,8 +360,15 @@ impl eframe::App for CropDeckApp {
             self.report_error(format!("Pipeline queue could not stop cleanly: {error}"));
         }
         self.program_service.take();
-        if let Err(error) = self.config.save() {
-            self.report_error(format!("Settings could not be saved: {error}"));
+        match self.config_persistence {
+            ConfigPersistence::SaveOnExit => {
+                if let Err(error) = self.config.save() {
+                    self.report_error(format!("Settings could not be saved: {error}"));
+                }
+            }
+            ConfigPersistence::KeepUnreadableFile => {
+                tracing::warn!("settings were not saved to keep the unreadable settings file");
+            }
         }
     }
 }
@@ -361,6 +390,30 @@ mod tests {
             display_file_name(Path::new("chapters/page10.webp")),
             "page10.webp"
         );
+    }
+
+    #[test]
+    fn unreadable_settings_are_never_saved_over() {
+        let mut startup_errors = Vec::new();
+
+        let (config, persistence) = startup_config(
+            Err(ConfigError::ConfigDirectoryUnavailable),
+            &mut startup_errors,
+        );
+
+        assert!(config.recent_sources().is_empty());
+        assert_eq!(persistence, ConfigPersistence::KeepUnreadableFile);
+        assert_eq!(startup_errors.len(), 1);
+    }
+
+    #[test]
+    fn loaded_settings_are_saved_on_exit() {
+        let mut startup_errors = Vec::new();
+
+        let (_, persistence) = startup_config(Ok(AppConfig::default()), &mut startup_errors);
+
+        assert_eq!(persistence, ConfigPersistence::SaveOnExit);
+        assert!(startup_errors.is_empty());
     }
 
     #[test]

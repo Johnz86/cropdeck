@@ -372,7 +372,7 @@ fn execute_with_timeout(
     timeout: Duration,
 ) -> Result<Output, ServiceError> {
     let mut child = process
-        .stdin(Stdio::piped())
+        .stdin(document.map_or_else(Stdio::null, |_| Stdio::piped()))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -384,13 +384,13 @@ fn execute_with_timeout(
     let stderr = child.stderr.take().expect("stderr was piped");
     let stdout_reader = thread::spawn(move || read_bounded(stdout));
     let stderr_reader = thread::spawn(move || read_bounded(stderr));
-    let stdin = child.stdin.take().expect("stdin was piped");
     let writer = document.map(|document| {
+        let mut stdin = child
+            .stdin
+            .take()
+            .expect("stdin was piped for the document");
         let document = document.to_owned();
-        thread::spawn(move || {
-            let mut stdin = stdin;
-            stdin.write_all(document.as_bytes())
-        })
+        thread::spawn(move || stdin.write_all(document.as_bytes()))
     });
     let started = Instant::now();
     let status = loop {
@@ -573,6 +573,20 @@ mod tests {
 
         assert!(matches!(result, Err(ServiceError::Timeout(_))));
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn program_reading_stdin_without_a_document_sees_end_of_input() {
+        let mut process = Command::new("/bin/sh");
+        process.args(["-c", "cat; printf done"]);
+
+        let output =
+            execute_with_timeout(process, Path::new("/bin/sh"), None, Duration::from_secs(2))
+                .expect("program finishes");
+
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"done");
     }
 
     #[test]

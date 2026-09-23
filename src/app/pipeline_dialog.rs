@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -38,6 +38,70 @@ pub(super) struct PipelineDialog {
     file_kind: Option<PipelineDialogKind>,
     export_document: Option<String>,
     readiness: HashMap<PipelineId, ProgramReadiness>,
+    program_draft: ProgramDraft,
+}
+
+#[derive(Debug, Default)]
+struct ProgramDraft {
+    pipeline: Option<PipelineId>,
+    committed_executable: PathBuf,
+    executable: String,
+    arguments: String,
+}
+
+impl ProgramDraft {
+    fn sync(&mut self, pipeline: PipelineId, program: &PipelineProgram) {
+        let (executable, arguments) = match program {
+            PipelineProgram::Protocol { executable } => {
+                (executable.as_deref().unwrap_or(Path::new("")), &[][..])
+            }
+            PipelineProgram::Command {
+                executable,
+                arguments,
+            } => (executable.as_path(), arguments.as_slice()),
+        };
+        let switched = self.pipeline.replace(pipeline) != Some(pipeline);
+        if switched || self.committed_executable != executable {
+            self.committed_executable = executable.to_path_buf();
+            self.executable = executable.display().to_string();
+        }
+        if switched
+            || self
+                .arguments
+                .lines()
+                .ne(arguments.iter().map(String::as_str))
+        {
+            self.arguments = arguments.join("\n");
+        }
+    }
+
+    fn executable_edited(&self) -> bool {
+        self.executable != self.committed_executable.display().to_string()
+    }
+
+    fn commit_executable(&mut self) -> PathBuf {
+        self.committed_executable = PathBuf::from(&self.executable);
+        self.committed_executable.clone()
+    }
+
+    fn parsed_arguments(&self) -> Vec<String> {
+        self.arguments.lines().map(str::to_owned).collect()
+    }
+}
+
+fn runs_protocol_executable(program: &PipelineProgram, executable: Option<&Path>) -> bool {
+    match program {
+        PipelineProgram::Protocol {
+            executable: current,
+        } => current.as_deref() == executable,
+        PipelineProgram::Command { .. } => false,
+    }
+}
+
+fn steps_have_tasks(steps: &[serde_json::Value]) -> bool {
+    steps
+        .iter()
+        .all(|step| step.get("task").is_some_and(serde_json::Value::is_string))
 }
 
 struct ProgramReadiness {
@@ -96,6 +160,20 @@ impl PipelineDialog {
             | ServiceResponse::Validated { .. }
             | ServiceResponse::Checked { .. } => {}
         }
+    }
+
+    fn retarget_catalog(&mut self, target: Option<(PipelineId, Option<PathBuf>)>) -> bool {
+        if target == self.catalog_target {
+            return false;
+        }
+        self.catalog_target = target;
+        self.catalog = None;
+        self.description_request = None;
+        self.validation_request = None;
+        self.selected_step = None;
+        self.description_status.clear();
+        self.validation_status.clear();
+        true
     }
 
     pub(super) fn readiness_error(&self, definition: &PipelineDefinition) -> Option<String> {
@@ -171,7 +249,11 @@ enum ProgramKind {
 }
 
 impl CropDeckApp {
-    pub(super) fn open_pipeline_picker(&mut self, kind: PipelineDialogKind, target: PipelineId) {
+    pub(super) fn open_pipeline_picker(
+        &mut self,
+        kind: PipelineDialogKind,
+        target: Option<PipelineId>,
+    ) {
         if self.pipeline_dialog.file_kind.is_some() {
             return;
         }
@@ -182,7 +264,7 @@ impl CropDeckApp {
         match filesystem.open_pipeline_dialog(kind) {
             Ok(()) => {
                 self.pipeline_dialog.file_kind = Some(kind);
-                self.pipeline_dialog.file_target = Some(target);
+                self.pipeline_dialog.file_target = target;
             }
             Err(error) => self.report_error(format!("Could not open file picker: {error}")),
         }
@@ -197,17 +279,18 @@ impl CropDeckApp {
             return;
         }
         self.pipeline_dialog.file_kind = None;
-        let Some(target) = self.pipeline_dialog.file_target.take() else {
-            return;
-        };
+        let target = self.pipeline_dialog.file_target.take();
         match kind {
             PipelineDialogKind::RunFiles => {
-                if !paths.is_empty() {
+                if let Some(target) = target
+                    && !paths.is_empty()
+                {
                     self.run_pipeline_on(target, paths);
                 }
             }
             PipelineDialogKind::Executable | PipelineDialogKind::OutputDirectory => {
-                if let Some(path) = paths.into_iter().next()
+                if let Some(target) = target
+                    && let Some(path) = paths.into_iter().next()
                     && let Some(definition) = self
                         .config
                         .pipelines_mut()
@@ -283,21 +366,18 @@ impl CropDeckApp {
                 stem.to_string_lossy().into_owned()
             });
         let steps = document["steps"].as_array().expect("checked array").clone();
-        if steps.iter().any(|step| {
-            !step.is_object() || !step.get("task").is_some_and(serde_json::Value::is_string)
-        }) {
+        if !steps_have_tasks(&steps) {
             self.report_error("Every pipeline step needs a task string");
             return;
         }
         let version = document["version"].as_u64().expect("checked version") as u32;
-        self.add_pipeline(name, steps);
-        if let Some(selected) = self.config.pipelines().selected
+        if let Some(imported) = self.add_pipeline(name, steps)
             && let Some(definition) = self
                 .config
                 .pipelines_mut()
                 .definitions
                 .iter_mut()
-                .find(|definition| definition.id == selected)
+                .find(|definition| definition.id == imported)
         {
             definition.document_version = version;
         }
@@ -325,9 +405,13 @@ impl CropDeckApp {
                 Ok(Some(response)) => {
                     if let ServiceResponse::Described { id, result } = &response
                         && self.pipeline_dialog.description_request == Some(*id)
-                        && let Some((target, _)) = self.pipeline_dialog.catalog_target.as_ref()
+                        && let Some((target, executable)) =
+                            self.pipeline_dialog.catalog_target.as_ref()
                     {
-                        if let Some(readiness) = self.pipeline_dialog.readiness.get_mut(target) {
+                        let executable = executable.as_deref();
+                        if let Some(readiness) = self.pipeline_dialog.readiness.get_mut(target)
+                            && runs_protocol_executable(&readiness.program, executable)
+                        {
                             readiness.result =
                                 Some(result.as_ref().map(|_| ()).map_err(ToString::to_string));
                         }
@@ -337,7 +421,10 @@ impl CropDeckApp {
                                 .pipelines_mut()
                                 .definitions
                                 .iter_mut()
-                                .find(|definition| definition.id == *target)
+                                .find(|definition| {
+                                    definition.id == *target
+                                        && runs_protocol_executable(&definition.program, executable)
+                                })
                         {
                             definition.document_version = catalog.document_version;
                         }
@@ -555,28 +642,25 @@ impl CropDeckApp {
                     PipelineProgram::Command { .. } => None,
                 })
         });
-        if target == self.pipeline_dialog.catalog_target {
+        if !self.pipeline_dialog.retarget_catalog(target) {
             return;
         }
-        self.pipeline_dialog.catalog_target = target.clone();
-        self.pipeline_dialog.catalog = None;
-        self.pipeline_dialog.validation_request = None;
-        self.pipeline_dialog.selected_step = None;
-        self.pipeline_dialog.validation_status.clear();
-        if let Some((_, executable)) = target {
-            self.pipeline_dialog.description_status = String::from("Loading tasks...");
-            let id = self.pipeline_dialog.next_id();
-            self.pipeline_dialog.description_request = Some(id);
-            if let Some(service) = &self.program_service {
-                if let Err(error) = service.describe(id, executable) {
-                    self.pipeline_dialog.description_status = error.to_string();
-                }
-            } else {
-                self.pipeline_dialog.description_status =
-                    String::from("Program service is unavailable");
+        let Some((_, executable)) = self.pipeline_dialog.catalog_target.as_ref() else {
+            return;
+        };
+        let Some(service) = &self.program_service else {
+            self.pipeline_dialog.description_status =
+                String::from("Program service is unavailable");
+            return;
+        };
+        let executable = executable.clone();
+        let id = self.pipeline_dialog.next_id();
+        match service.describe(id, executable) {
+            Ok(()) => {
+                self.pipeline_dialog.description_request = Some(id);
+                self.pipeline_dialog.description_status = String::from("Loading tasks...");
             }
-        } else {
-            self.pipeline_dialog.description_status.clear();
+            Err(error) => self.pipeline_dialog.description_status = error.to_string(),
         }
     }
 
@@ -868,42 +952,29 @@ impl CropDeckApp {
                 },
             };
         }
+        let draft = &mut self.pipeline_dialog.program_draft;
+        draft.sync(definition.id, &definition.program);
         match &mut definition.program {
             PipelineProgram::Protocol {
                 executable: Some(path),
             } => {
-                let mut text = path.display().to_string();
-                ui.horizontal(|ui| {
-                    ui.label("Executable");
-                    if ui.text_edit_singleline(&mut text).changed() {
-                        *path = PathBuf::from(text);
-                    }
-                    if ui.button("Browse").clicked() {
-                        *action = Some(DialogAction::BrowseExecutable(definition.id));
-                    }
-                });
+                if executable_field(ui, draft, path) {
+                    *action = Some(DialogAction::BrowseExecutable(definition.id));
+                }
             }
             PipelineProgram::Command {
                 executable,
                 arguments,
             } => {
-                let mut path = executable.display().to_string();
-                ui.horizontal(|ui| {
-                    ui.label("Executable");
-                    if ui.text_edit_singleline(&mut path).changed() {
-                        *executable = PathBuf::from(path);
-                    }
-                    if ui.button("Browse").clicked() {
-                        *action = Some(DialogAction::BrowseExecutable(definition.id));
-                    }
-                });
-                let mut argument_lines = arguments.join("\n");
+                if executable_field(ui, draft, executable) {
+                    *action = Some(DialogAction::BrowseExecutable(definition.id));
+                }
                 ui.label("One argument per line. Tokens: {input}, {input_stem}, {output_dir}");
                 if ui
-                    .add(egui::TextEdit::multiline(&mut argument_lines).desired_rows(3))
+                    .add(egui::TextEdit::multiline(&mut draft.arguments).desired_rows(3))
                     .changed()
                 {
-                    *arguments = argument_lines.lines().map(str::to_owned).collect();
+                    *arguments = draft.parsed_arguments();
                 }
             }
             PipelineProgram::Protocol { executable: None } => {}
@@ -1039,8 +1110,16 @@ impl CropDeckApp {
 
     fn apply_pipeline_action(&mut self, action: DialogAction) {
         match action {
-            DialogAction::New => self.add_pipeline(String::from("New pipeline"), Vec::new()),
-            DialogAction::Template(name, steps) => self.add_pipeline(name, steps),
+            DialogAction::New => {
+                self.add_pipeline(String::from("New pipeline"), Vec::new());
+            }
+            DialogAction::Template(name, steps) => {
+                if steps_have_tasks(&steps) {
+                    self.add_pipeline(name, steps);
+                } else {
+                    self.report_error(format!("Template {name} has a step without a task"));
+                }
+            }
             DialogAction::Duplicate(id) => {
                 if let Some(existing) = self
                     .config
@@ -1102,20 +1181,16 @@ impl CropDeckApp {
                 if let Some(input) = self.last_export.clone() {
                     self.run_pipeline_on(id, vec![input]);
                 } else {
-                    self.open_pipeline_picker(PipelineDialogKind::RunFiles, id);
+                    self.open_pipeline_picker(PipelineDialogKind::RunFiles, Some(id));
                 }
             }
             DialogAction::BrowseExecutable(id) => {
-                self.open_pipeline_picker(PipelineDialogKind::Executable, id);
+                self.open_pipeline_picker(PipelineDialogKind::Executable, Some(id));
             }
             DialogAction::BrowseOutput(id) => {
-                self.open_pipeline_picker(PipelineDialogKind::OutputDirectory, id);
+                self.open_pipeline_picker(PipelineDialogKind::OutputDirectory, Some(id));
             }
-            DialogAction::Import => {
-                if let Some(id) = self.config.pipelines().selected {
-                    self.open_pipeline_picker(PipelineDialogKind::Import, id);
-                }
-            }
+            DialogAction::Import => self.open_pipeline_picker(PipelineDialogKind::Import, None),
             DialogAction::Export(id) => {
                 if let Some(definition) = self
                     .config
@@ -1132,7 +1207,7 @@ impl CropDeckApp {
                     match definition.render_document(version) {
                         Ok(document) => {
                             self.pipeline_dialog.export_document = Some(document);
-                            self.open_pipeline_picker(PipelineDialogKind::Export, id);
+                            self.open_pipeline_picker(PipelineDialogKind::Export, Some(id));
                         }
                         Err(error) => self.report_error(error.to_string()),
                     }
@@ -1142,7 +1217,7 @@ impl CropDeckApp {
         }
     }
 
-    fn add_pipeline(&mut self, name: String, steps: Vec<serde_json::Value>) {
+    fn add_pipeline(&mut self, name: String, steps: Vec<serde_json::Value>) -> Option<PipelineId> {
         match PipelineDefinition::new(name) {
             Ok(mut definition) => {
                 if let Some(catalog) = self
@@ -1164,10 +1239,26 @@ impl CropDeckApp {
                 self.config.pipelines_mut().definitions.push(definition);
                 self.config.pipelines_mut().selected = Some(id);
                 self.pipeline_dialog.selected_step = None;
+                Some(id)
             }
-            Err(error) => self.report_error(error.to_string()),
+            Err(error) => {
+                self.report_error(error.to_string());
+                None
+            }
         }
     }
+}
+
+fn executable_field(ui: &mut egui::Ui, draft: &mut ProgramDraft, executable: &mut PathBuf) -> bool {
+    ui.horizontal(|ui| {
+        ui.label("Executable");
+        if ui.text_edit_singleline(&mut draft.executable).lost_focus() && draft.executable_edited()
+        {
+            *executable = draft.commit_executable();
+        }
+        ui.button("Browse").clicked()
+    })
+    .inner
 }
 
 fn after_export_warning(
@@ -1234,6 +1325,158 @@ mod tests {
             dialog.readiness_error(&definition).as_deref(),
             Some("not found")
         );
+    }
+
+    fn command(executable: &str, arguments: &[&str]) -> PipelineProgram {
+        PipelineProgram::Command {
+            executable: PathBuf::from(executable),
+            arguments: arguments
+                .iter()
+                .map(|argument| (*argument).to_owned())
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn argument_draft_keeps_a_trailing_newline_for_the_next_argument() {
+        let pipeline = PipelineDefinition::new(String::from("Test"))
+            .expect("definition")
+            .id;
+        let mut draft = ProgramDraft::default();
+        draft.sync(pipeline, &command("tool", &["{input}"]));
+        draft.arguments.push('\n');
+        let program = PipelineProgram::Command {
+            executable: PathBuf::from("tool"),
+            arguments: draft.parsed_arguments(),
+        };
+
+        draft.sync(pipeline, &program);
+        draft.arguments.push_str("--flag");
+
+        assert_eq!(draft.parsed_arguments(), ["{input}", "--flag"]);
+    }
+
+    #[test]
+    fn program_draft_resets_when_the_pipeline_or_committed_program_changes() {
+        let first = PipelineDefinition::new(String::from("First"))
+            .expect("definition")
+            .id;
+        let second = PipelineDefinition::new(String::from("Second"))
+            .expect("definition")
+            .id;
+        let mut draft = ProgramDraft::default();
+        draft.sync(first, &command("tool", &["a"]));
+        draft.arguments.push('\n');
+        draft.executable.push_str("-typing");
+
+        draft.sync(first, &command("tool", &["a"]));
+        assert_eq!(draft.executable, "tool-typing");
+        assert_eq!(draft.arguments, "a\n");
+
+        draft.sync(second, &command("tool", &["a"]));
+        assert_eq!(draft.executable, "tool");
+        assert_eq!(draft.arguments, "a");
+
+        draft.sync(second, &command("/usr/bin/other", &["b", "c"]));
+        assert_eq!(draft.executable, "/usr/bin/other");
+        assert_eq!(draft.arguments, "b\nc");
+    }
+
+    #[test]
+    fn executable_draft_is_applied_only_when_committed() {
+        let pipeline = PipelineDefinition::new(String::from("Test"))
+            .expect("definition")
+            .id;
+        let mut draft = ProgramDraft::default();
+        draft.sync(pipeline, &command("tool", &[]));
+        draft.executable = String::from("/opt/tool");
+
+        let committed = draft.commit_executable();
+        draft.sync(pipeline, &command("/opt/tool", &[]));
+
+        assert_eq!(committed, PathBuf::from("/opt/tool"));
+        assert_eq!(draft.executable, "/opt/tool");
+    }
+
+    #[test]
+    fn unedited_executable_is_not_committed_again() {
+        let pipeline = PipelineDefinition::new(String::from("Test"))
+            .expect("definition")
+            .id;
+        let mut draft = ProgramDraft::default();
+        draft.sync(pipeline, &command("/opt/tool", &[]));
+
+        let untouched = draft.executable_edited();
+        draft.executable.push_str("-v2");
+        let edited = draft.executable_edited();
+
+        assert!(!untouched);
+        assert!(edited);
+    }
+
+    #[test]
+    fn stale_description_is_dropped_after_the_target_changes() {
+        let pipeline = PipelineDefinition::new(String::from("Test"))
+            .expect("definition")
+            .id;
+        let mut dialog = PipelineDialog {
+            catalog_target: Some((pipeline, Some(PathBuf::from("/old")))),
+            description_request: Some(ServiceRequestId(3)),
+            ..PipelineDialog::default()
+        };
+        let catalog: ProgramCatalog = serde_json::from_value(serde_json::json!({
+            "protocol": 1,
+            "program": {"name": "old", "version": "1"},
+            "document_version": 1,
+            "tasks": [],
+        }))
+        .expect("catalog");
+
+        assert!(dialog.retarget_catalog(Some((pipeline, Some(PathBuf::from("/new"))))));
+        dialog.accept(ServiceResponse::Described {
+            id: ServiceRequestId(3),
+            result: Ok(catalog),
+        });
+
+        assert!(dialog.catalog.is_none());
+        assert!(dialog.description_request.is_none());
+        assert!(!dialog.retarget_catalog(Some((pipeline, Some(PathBuf::from("/new"))))));
+    }
+
+    #[test]
+    fn description_results_apply_only_to_the_described_executable() {
+        let described = Some(Path::new("/opt/tool"));
+
+        assert!(runs_protocol_executable(
+            &PipelineProgram::Protocol {
+                executable: Some(PathBuf::from("/opt/tool")),
+            },
+            described
+        ));
+        assert!(!runs_protocol_executable(
+            &PipelineProgram::Protocol {
+                executable: Some(PathBuf::from("/opt/other")),
+            },
+            described
+        ));
+        assert!(!runs_protocol_executable(
+            &command("/opt/tool", &[]),
+            described
+        ));
+    }
+
+    #[test]
+    fn template_steps_need_objects_with_task_names() {
+        let valid = [serde_json::json!({"task": "resize"})];
+        let missing_task = [serde_json::json!({"task": "resize"}), serde_json::json!({})];
+        let not_object = [serde_json::json!("resize")];
+        let numeric_task = [serde_json::json!({"task": 3})];
+
+        assert!(steps_have_tasks(&valid));
+        assert!(steps_have_tasks(&[]));
+        assert!(!steps_have_tasks(&missing_task));
+        assert!(!steps_have_tasks(&not_object));
+        assert!(!steps_have_tasks(&numeric_task));
     }
 
     #[test]
