@@ -79,3 +79,13 @@ pub fn nearest_upscale_session(scale: usize) -> impl InferenceSession {
         Ok(Tensor::new(vec![1, 3, out_height, out_width], data))
     })
 }
+
+pub fn horizontal_ramp_session() -> impl InferenceSession {
+    FnSession(|input: Tensor| {
+        let (height, width) = input.spatial_size().expect("image tensor");
+        let data = (0..height * width)
+            .map(|index| (index % width) as f32)
+            .collect();
+        Ok(Tensor::new(vec![1, height, width], data))
+    })
+}

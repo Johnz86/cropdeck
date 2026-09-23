@@ -6,6 +6,7 @@ use crate::assets::ModelAsset;
 use crate::error::PipelineError;
 use crate::geometry::BoundingBox;
 use crate::tasks::background::RemoveBackgroundStep;
+use crate::tasks::depth::DepthStep;
 use crate::tasks::resize::ResizeStep;
 use crate::tasks::upscale::UpscaleStep;
 
@@ -43,6 +44,7 @@ pub enum Step {
     Trim(TrimStep),
     Upscale(UpscaleStep),
     Resize(ResizeStep),
+    EstimateDepth(DepthStep),
     Save(SaveStep),
 }
 
@@ -55,6 +57,7 @@ impl Step {
             Self::Trim(_) => "trim",
             Self::Upscale(_) => "upscale",
             Self::Resize(_) => "resize",
+            Self::EstimateDepth(_) => "estimate_depth",
             Self::Save(_) => "save",
         }
     }
@@ -64,6 +67,7 @@ impl Step {
         match self {
             Self::RemoveBackground(step) => Some(step.model().asset()),
             Self::Upscale(step) => Some(step.model().asset()),
+            Self::EstimateDepth(step) => Some(step.model().asset()),
             Self::Crop(_) | Self::Trim(_) | Self::Resize(_) | Self::Save(_) => None,
         }
     }
@@ -145,6 +149,7 @@ mod tests {
             { "task": "upscale", "model": "realesr_general_x4v3", "tile_size": 256 },
             { "task": "save", "suffix": "_4x" },
             { "task": "resize", "mode": "fit", "width": 1024, "height": 1024 },
+            { "task": "estimate_depth" },
             { "task": "remove_background" }
         ]
     }"#;
@@ -164,6 +169,7 @@ mod tests {
                 "upscale",
                 "save",
                 "resize",
+                "estimate_depth",
                 "remove_background",
             ]
         );
@@ -181,7 +187,12 @@ mod tests {
 
         assert_eq!(
             names,
-            vec!["isnet-anime", "realesr-general-x4v3", "birefnet-lite"]
+            vec![
+                "isnet-anime",
+                "realesr-general-x4v3",
+                "depth-anything-v2-small",
+                "birefnet-lite"
+            ]
         );
     }
 

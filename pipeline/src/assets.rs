@@ -55,6 +55,14 @@ pub static REALESR_GENERAL_X4V3: ModelAsset = ModelAsset {
     size_bytes: 4_866_417,
 };
 
+pub static DEPTH_ANYTHING_V2_SMALL: ModelAsset = ModelAsset {
+    name: "depth-anything-v2-small",
+    relative_path: "depth/depth-anything-v2-small.onnx",
+    url: "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx",
+    sha256: "afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c",
+    size_bytes: 99_060_839,
+};
+
 pub static ALL_ASSETS: &[&ModelAsset] = &[
     &U2NETP,
     &ISNET_ANIME,
@@ -62,4 +70,5 @@ pub static ALL_ASSETS: &[&ModelAsset] = &[
     &BIREFNET_LITE,
     &REALESR_ANIMEVIDEOV3_X4,
     &REALESR_GENERAL_X4V3,
+    &DEPTH_ANYTHING_V2_SMALL,
 ];

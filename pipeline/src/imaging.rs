@@ -1,13 +1,16 @@
 use std::fs;
 use std::path::Path;
 
+use fast_image_resize::images::ImageRef;
 use fast_image_resize::{
     FilterType, IntoImageView, IntoImageViewMut, ResizeAlg, ResizeOptions, Resizer,
 };
-use image::{GrayImage, ImageBuffer, ImageFormat, Pixel, Rgb, RgbImage, RgbaImage};
+use image::{GrayImage, ImageBuffer, ImageFormat, Luma, Pixel, Rgb, RgbImage, RgbaImage};
 
 use crate::error::PipelineError;
 use crate::geometry::{BoundingBox, Dimensions, neighbor_indices};
+
+pub type Gray16Image = ImageBuffer<Luma<u16>, Vec<u16>>;
 
 const JPEG_BACKGROUND: Rgb<u8> = Rgb([255, 255, 255]);
 
@@ -42,6 +45,16 @@ pub fn save_rgba(image: &RgbaImage, path: &Path) -> Result<(), PipelineError> {
         path: path.to_path_buf(),
         source,
     })
+}
+
+pub fn save_gray16(image: &Gray16Image, path: &Path) -> Result<(), PipelineError> {
+    ensure_parent_dir(path)?;
+    image
+        .save_with_format(path, ImageFormat::Png)
+        .map_err(|source| PipelineError::SaveImage {
+            path: path.to_path_buf(),
+            source,
+        })
 }
 
 #[must_use]
@@ -251,6 +264,38 @@ where
     Ok(output)
 }
 
+pub fn resized_f32_plane(
+    plane: &[f32],
+    source: Dimensions,
+    target: Dimensions,
+) -> Result<Vec<f32>, PipelineError> {
+    let bytes: Vec<u8> = plane.iter().flat_map(|value| value.to_ne_bytes()).collect();
+    let view = ImageRef::new(
+        source.width,
+        source.height,
+        &bytes,
+        fast_image_resize::PixelType::F32,
+    )
+    .expect("disparity plane matches its dimensions");
+    let mut output = fast_image_resize::images::Image::new(
+        target.width,
+        target.height,
+        fast_image_resize::PixelType::F32,
+    );
+    Resizer::new().resize(
+        &view,
+        &mut output,
+        &ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::CatmullRom)),
+    )?;
+    Ok(output
+        .buffer()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| f32::from_ne_bytes(*bytes))
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use image::Rgba;
@@ -386,5 +431,16 @@ mod tests {
             resized(&image, Dimensions::new(0, 3), FilterType::Bilinear),
             Err(PipelineError::EmptyImage)
         ));
+    }
+
+    #[test]
+    fn resized_f32_plane_preserves_constant_values() {
+        let plane = vec![0.25f32; 16];
+
+        let output = resized_f32_plane(&plane, Dimensions::new(4, 4), Dimensions::new(8, 2))
+            .expect("resize");
+
+        assert_eq!(output.len(), 16);
+        assert!(output.iter().all(|value| (value - 0.25).abs() < 1e-4));
     }
 }

@@ -5,10 +5,11 @@ use image::RgbaImage;
 use serde::Serialize;
 
 use crate::error::PipelineError;
-use crate::imaging::{crop, load_rgba, save_rgba, trim_transparent};
+use crate::imaging::{crop, load_rgba, save_gray16, save_rgba, trim_transparent};
 use crate::inference::ModelProvider;
 use crate::spec::{PipelineSpec, Step};
 use crate::tasks::background::remove_background;
+use crate::tasks::depth::estimate_depth;
 use crate::tasks::resize::resize;
 use crate::tasks::upscale::upscale;
 
@@ -64,6 +65,11 @@ impl<'a> Pipeline<'a> {
             Step::Trim(settings) => trim_transparent(&image, settings.margin()),
             Step::Upscale(settings) => upscale(&image, settings, self.models),
             Step::Resize(settings) => resize(&image, settings),
+            Step::EstimateDepth(settings) => {
+                let depth = estimate_depth(&image, settings, self.models)?;
+                save_gray16(&depth, &outputs.claim(settings.output_suffix(), "png")?)?;
+                Ok(image)
+            }
             Step::Save(settings) => {
                 let extension = outputs.image_extension();
                 save_rgba(&image, &outputs.claim(settings.suffix(), &extension)?)?;
@@ -143,7 +149,9 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::testing::{FakeModels, nearest_upscale_session, square_mask_session};
+    use crate::testing::{
+        FakeModels, horizontal_ramp_session, nearest_upscale_session, square_mask_session,
+    };
 
     fn write_input(dir: &TempDir, width: u32, height: u32) -> PathBuf {
         let path = dir.path().join("input.png");
@@ -229,6 +237,21 @@ mod tests {
 
         let resized = image::open(&output).expect("final");
         assert_eq!((resized.width(), resized.height()), (16, 8));
+    }
+
+    #[test]
+    fn depth_step_writes_sixteen_bit_side_output() {
+        let dir = TempDir::new().expect("temp dir");
+        let input = write_input(&dir, 28, 28);
+        let output = dir.path().join("result.png");
+        let mut models = FakeModels::with_session(horizontal_ramp_session());
+        let spec = r#"{"version":1,"steps":[{"task":"estimate_depth","resolution":28}]}"#;
+
+        let report = run(spec, &mut models, &input, &output).expect("pipeline succeeds");
+
+        assert_eq!(file_names(&report), vec!["result_depth.png", "result.png"]);
+        let depth = image::open(&report.outputs[0]).expect("depth map");
+        assert_eq!(depth.color(), image::ColorType::L16);
     }
 
     #[test]
