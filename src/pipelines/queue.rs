@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -13,6 +14,7 @@ use eframe::egui;
 use serde_json::Value;
 use thiserror::Error;
 
+use super::process::{PIPE_DRAIN_GRACE, kill_process_tree, pipeline_command};
 use super::service::resolve_program;
 use super::{JobRequest, PipelineDefinition, PipelineProgram, substitute_arguments};
 
@@ -91,7 +93,7 @@ pub struct RunQueue {
     events: Receiver<QueueEvent>,
     worker: Option<JoinHandle<()>>,
     next_id: AtomicU64,
-    document_cache: Mutex<HashMap<super::PipelineId, (String, Weak<str>)>>,
+    document_cache: Mutex<HashMap<super::PipelineId, (u64, Weak<str>)>>,
 }
 
 #[derive(Debug)]
@@ -109,17 +111,32 @@ enum JobKind {
     Fetch(PipelineDefinition),
 }
 
+impl JobKind {
+    fn definition(&self) -> &PipelineDefinition {
+        match self {
+            JobKind::Run(request) => &request.pipeline,
+            JobKind::Fetch(definition) => definition,
+        }
+    }
+}
+
+fn fingerprint(definition: &PipelineDefinition) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    definition.hash(&mut hasher);
+    hasher.finish()
+}
+
 #[derive(Debug)]
 struct Job {
     id: JobId,
     kind: JobKind,
-    fingerprint: String,
+    fingerprint: u64,
     document: Arc<str>,
 }
 
 struct WorkerState {
     pending: VecDeque<Box<Job>>,
-    waiting: HashSet<(PathBuf, String)>,
+    waiting: HashSet<(PathBuf, u64)>,
     paused: bool,
 }
 
@@ -130,19 +147,16 @@ struct WorkerChannels<'a> {
 }
 
 impl Job {
-    fn key(&self) -> (PathBuf, String) {
+    fn key(&self) -> (PathBuf, u64) {
         let path = match &self.kind {
             JobKind::Run(request) => request.input.clone(),
             JobKind::Fetch(_) => PathBuf::new(),
         };
-        (path, self.fingerprint.clone())
+        (path, self.fingerprint)
     }
 
     fn definition(&self) -> &PipelineDefinition {
-        match &self.kind {
-            JobKind::Run(request) => &request.pipeline,
-            JobKind::Fetch(definition) => definition,
-        }
+        self.kind.definition()
     }
 
     fn input(&self) -> Option<&Path> {
@@ -208,15 +222,8 @@ impl RunQueue {
             })
             .map(JobId)
             .map_err(|_| QueueError::IdExhausted)?;
-        let fingerprint = serde_json::to_string(match &kind {
-            JobKind::Run(request) => &request.pipeline,
-            JobKind::Fetch(definition) => definition,
-        })
-        .expect("pipeline definitions serialize");
-        let definition = match &kind {
-            JobKind::Run(request) => &request.pipeline,
-            JobKind::Fetch(definition) => definition,
-        };
+        let definition = kind.definition();
+        let fingerprint = fingerprint(definition);
         let document = if matches!(definition.program, PipelineProgram::Protocol { .. }) {
             let mut cache = self
                 .document_cache
@@ -233,10 +240,7 @@ impl RunQueue {
                         .render_document(definition.document_version)
                         .expect("pipeline JSON values serialize"),
                 );
-                cache.insert(
-                    definition.id,
-                    (fingerprint.clone(), Arc::downgrade(&document)),
-                );
+                cache.insert(definition.id, (fingerprint, Arc::downgrade(&document)));
                 document
             }
         } else {
@@ -509,16 +513,11 @@ fn prepare_command(job: &Job, data_directory: &Path) -> Result<(Command, Option<
     let definition = job.definition();
     let mut command = match &definition.program {
         PipelineProgram::Protocol { executable } => {
-            Command::new(resolve_program(executable.as_deref()))
+            pipeline_command(resolve_program(executable.as_deref()))
         }
-        PipelineProgram::Command { executable, .. } => Command::new(executable),
+        PipelineProgram::Command { executable, .. } => pipeline_command(executable),
     };
     command.current_dir(data_directory);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
     let mut command_output_directory = None;
     match &job.kind {
         JobKind::Fetch(_) => {
@@ -595,40 +594,51 @@ fn monitor_child(
     let mut stdin = child.stdin.take().expect("stdin was piped");
     let document = Arc::clone(&job.document);
     let (writer_sender, writer_receiver) = crossbeam_channel::bounded(1);
-    let writer = thread::spawn(move || {
-        let result = stdin.write_all(document.as_bytes());
-        let _ = writer_sender.send(result);
+    thread::spawn(move || {
+        let _ = writer_sender.send(stdin.write_all(document.as_bytes()));
     });
-    let (pipe_sender, pipe_receiver) = crossbeam_channel::unbounded();
-    let output_reader = thread::spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            match line {
-                Ok(line) => {
-                    if pipe_sender.send(PipeEvent::Line(line)).is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        let _ = pipe_sender.send(PipeEvent::Eof);
+    let (line_sender, line_receiver) = crossbeam_channel::unbounded();
+    thread::spawn(move || forward_lines(BufReader::new(stdout), &line_sender));
+    let (error_sender, error_receiver) = crossbeam_channel::bounded(1);
+    thread::spawn(move || {
+        let _ = error_sender.send(read_tail(stderr));
     });
-    let error_reader = thread::spawn(move || read_tail(stderr));
     let tick = crossbeam_channel::tick(Duration::from_millis(100));
     let mut pipe_state = PipeState::default();
     let mut cancelled = false;
     let mut shutdown = false;
+    let mut commands_open = true;
     let mut stdout_done = false;
-    let mut child_done = false;
+    let mut stderr_tail = None;
     let mut writer_done = false;
     let mut write_error = None;
-    let closed_pipe = crossbeam_channel::never();
+    let mut exit: Option<(ExitStatus, Instant)> = None;
+    let closed_commands = crossbeam_channel::never();
+    let closed_lines = crossbeam_channel::never();
+    let closed_errors = crossbeam_channel::never();
     let closed_writer = crossbeam_channel::never();
-    while !stdout_done || !child_done || !writer_done {
-        let pipe_events = if stdout_done {
-            &closed_pipe
+    let status = loop {
+        if let Some((status, reaped_at)) = exit {
+            let drained = stdout_done && stderr_tail.is_some() && writer_done;
+            let abandoned = cancelled || shutdown || reaped_at.elapsed() >= PIPE_DRAIN_GRACE;
+            if drained || abandoned {
+                break status;
+            }
+        }
+        let command_events = if commands_open {
+            channels.commands
         } else {
-            &pipe_receiver
+            &closed_commands
+        };
+        let line_events = if stdout_done {
+            &closed_lines
+        } else {
+            &line_receiver
+        };
+        let error_events = if stderr_tail.is_some() {
+            &closed_errors
+        } else {
+            &error_receiver
         };
         let writer_events = if writer_done {
             &closed_writer
@@ -636,69 +646,80 @@ fn monitor_child(
             &writer_receiver
         };
         select! {
-            recv(channels.commands) -> message => match message {
-                Ok(QueueCommand::Cancel(id)) if id == job.id => { cancelled = true; let _ = child.kill(); }
+            recv(command_events) -> message => match message {
+                Ok(QueueCommand::Cancel(id)) if id == job.id => {
+                    cancelled = true;
+                    kill_process_tree(child);
+                }
                 Ok(QueueCommand::CancelAll) => {
                     for waiting_job in state.pending.drain(..) {
                         emit(channels.events, channels.repaint, QueueEvent::Cancelled { job: waiting_job.id });
                     }
                     state.waiting.clear();
                     cancelled = true;
-                    let _ = child.kill();
+                    kill_process_tree(child);
                 }
-                Ok(QueueCommand::Shutdown) | Err(_) => { shutdown = true; let _ = child.kill(); }
+                Ok(QueueCommand::Shutdown) | Err(_) => {
+                    shutdown = true;
+                    commands_open = false;
+                    kill_process_tree(child);
+                }
                 Ok(command) => {
                     apply_idle_command(command, state, channels);
                 }
             },
-            recv(pipe_events) -> message => match message {
+            recv(line_events) -> message => match message {
                 Ok(PipeEvent::Line(line)) => parse_event(job.id, &line, &mut pipe_state, channels.events, channels.repaint),
                 Ok(PipeEvent::Eof) | Err(_) => stdout_done = true,
             },
+            recv(error_events) -> message => stderr_tail = Some(message.unwrap_or_default()),
             recv(writer_events) -> message => {
                 writer_done = true;
                 if let Ok(Err(error)) = message {
                     write_error = Some(format!("Could not send pipeline document: {error}"));
-                    let _ = child.kill();
+                    kill_process_tree(child);
                 }
             },
-            recv(tick) -> _ => match child.try_wait() {
-                Ok(Some(_)) => child_done = true,
-                Ok(None) => {},
-                Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = output_reader.join();
-                    let _ = error_reader.join();
-                    let _ = writer.join();
-                    return MonitorResult::WaitFailed(error);
+            recv(tick) -> _ => if exit.is_none() {
+                match child.try_wait() {
+                    Ok(Some(status)) => exit = Some((status, Instant::now())),
+                    Ok(None) => {},
+                    Err(error) => {
+                        kill_process_tree(child);
+                        let _ = child.wait();
+                        return MonitorResult::WaitFailed(error);
+                    }
                 }
             },
         }
-    }
-    let status = child.wait();
-    let _ = output_reader.join();
-    let stderr_tail = error_reader.join().unwrap_or_default();
-    let _ = writer.join();
+    };
     if shutdown {
         return MonitorResult::Shutdown;
     }
     if cancelled {
         return MonitorResult::Cancelled;
     }
-    match status {
-        Ok(status) => {
-            append_tail(&mut pipe_state.log_tail, &stderr_tail);
-            MonitorResult::Completed {
-                status,
-                outputs: pipe_state.outputs,
-                error: write_error.or(pipe_state.error),
-                log_tail: String::from_utf8_lossy(pipe_state.log_tail.make_contiguous())
-                    .into_owned(),
-            }
-        }
-        Err(error) => MonitorResult::WaitFailed(error),
+    append_tail(&mut pipe_state.log_tail, &stderr_tail.unwrap_or_default());
+    MonitorResult::Completed {
+        status,
+        outputs: pipe_state.outputs,
+        error: write_error.or(pipe_state.error),
+        log_tail: String::from_utf8_lossy(pipe_state.log_tail.make_contiguous()).into_owned(),
     }
+}
+
+fn forward_lines(mut reader: impl BufRead, sender: &Sender<PipeEvent>) {
+    let mut buffer = Vec::new();
+    while matches!(reader.read_until(b'\n', &mut buffer), Ok(read) if read > 0) {
+        let line = buffer.strip_suffix(b"\n").unwrap_or(&buffer);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let event = PipeEvent::Line(String::from_utf8_lossy(line).into_owned());
+        if sender.send(event).is_err() {
+            return;
+        }
+        buffer.clear();
+    }
+    let _ = sender.send(PipeEvent::Eof);
 }
 
 fn parse_event(
@@ -823,7 +844,7 @@ mod tests {
                 .pop_front()
                 .expect("one script per launch");
             self.launches.fetch_add(1, AtomicOrdering::Relaxed);
-            Command::new("/bin/sh")
+            pipeline_command("/bin/sh")
                 .args(["-c", &script])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -886,7 +907,7 @@ mod tests {
                 pipeline,
                 input: input.clone(),
             }),
-            fingerprint: String::new(),
+            fingerprint: 0,
             document: Arc::from(document),
         };
 
@@ -1063,15 +1084,7 @@ mod tests {
         let job = queue
             .enqueue(JobRequest { pipeline, input })
             .expect("queued");
-        let started = Instant::now();
-        while !matches!(queue.poll().expect("poll"), Some(QueueEvent::Started { job: id }) if id == job)
-        {
-            assert!(
-                started.elapsed() < Duration::from_secs(2),
-                "job did not start"
-            );
-            thread::sleep(Duration::from_millis(5));
-        }
+        let started = wait_for_start(&queue, job);
 
         queue.cancel(job).expect("cancel");
         let events = collect_until(&queue, 1);
@@ -1082,6 +1095,78 @@ mod tests {
                 .any(|event| matches!(event, QueueEvent::Cancelled { job: id } if *id == job))
         );
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    fn wait_for_start(queue: &RunQueue, job: JobId) -> Instant {
+        let started = Instant::now();
+        while !matches!(queue.poll().expect("poll"), Some(QueueEvent::Started { job: id }) if id == job)
+        {
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "job did not start"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        started
+    }
+
+    #[cfg(unix)]
+    fn assert_running_job_cancels_promptly(script: &str) {
+        let directory = TempDir::new().expect("temp dir");
+        let queue = RunQueue::new(
+            egui::Context::default(),
+            directory.path().join("data"),
+            false,
+        )
+        .expect("queue starts");
+        let job = queue
+            .enqueue(fake_job(&directory, "first", script))
+            .expect("queued");
+        let started = wait_for_start(&queue, job);
+
+        queue.cancel(job).expect("cancel request");
+        let events = collect_until(&queue, 1);
+
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, QueueEvent::Cancelled { job: id } if *id == job))
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        queue.shutdown().expect("shutdown");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellation_is_prompt_when_a_grandchild_holds_the_pipes() {
+        assert_running_job_cancels_promptly("sleep 30; true");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finished_job_does_not_wait_for_a_grandchild_holding_the_pipes() {
+        let directory = TempDir::new().expect("temp dir");
+        let queue = RunQueue::new(
+            egui::Context::default(),
+            directory.path().join("data"),
+            false,
+        )
+        .expect("queue starts");
+        let job = queue
+            .enqueue(fake_job(&directory, "first", "sleep 10 & exit 0"))
+            .expect("queued");
+        let started = wait_for_start(&queue, job);
+
+        let events = collect_until(&queue, 1);
+
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, QueueEvent::Finished { job: id, .. } if *id == job))
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        queue.shutdown().expect("shutdown");
     }
 
     #[cfg(unix)]
@@ -1126,37 +1211,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn running_job_can_be_cancelled_and_worker_shuts_down_promptly() {
-        let directory = TempDir::new().expect("temp dir");
-        let queue = RunQueue::new(
-            egui::Context::default(),
-            directory.path().join("data"),
-            false,
-        )
-        .expect("queue starts");
-        let job = queue
-            .enqueue(fake_job(&directory, "first", "exec sleep 3"))
-            .expect("queued");
-        let started = Instant::now();
-        loop {
-            assert!(
-                started.elapsed() < Duration::from_secs(2),
-                "job did not start"
-            );
-            if matches!(queue.poll().expect("queue poll"), Some(QueueEvent::Started { job: started_job }) if started_job == job)
-            {
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-
-        queue.cancel(job).expect("cancel request");
-        let events = collect_until(&queue, 1);
-
-        assert!(events.iter().any(
-            |event| matches!(event, QueueEvent::Cancelled { job: cancelled } if *cancelled == job)
-        ));
-        assert!(started.elapsed() < Duration::from_secs(2));
-        queue.shutdown().expect("shutdown");
+        assert_running_job_cancels_promptly("exec sleep 3");
     }
 
     #[cfg(unix)]
@@ -1294,6 +1349,54 @@ mod tests {
             .expect("queued document is live");
 
         assert!(Arc::ptr_eq(&first, &second));
+        queue.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn output_lines_survive_invalid_utf8() {
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        let output = b"\xff\xfe\n{\"event\":\"job_started\"}\r\nlast".as_slice();
+
+        forward_lines(output, &sender);
+
+        let lines: Vec<String> = receiver
+            .try_iter()
+            .map_while(|event| match event {
+                PipeEvent::Line(line) => Some(line),
+                PipeEvent::Eof => None,
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            ["\u{fffd}\u{fffd}", r#"{"event":"job_started"}"#, "last"]
+        );
+    }
+
+    #[test]
+    fn fingerprint_tracks_definition_changes() {
+        let definition = PipelineDefinition::new(String::from("Hashed")).expect("definition");
+        let mut changed = definition.clone();
+        changed.document_version += 1;
+
+        let original = fingerprint(&definition);
+
+        assert_eq!(original, fingerprint(&definition.clone()));
+        assert_ne!(original, fingerprint(&changed));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_output_directory_can_be_queued() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let queue = RunQueue::new(egui::Context::default(), PathBuf::from("unused"), true)
+            .expect("queue starts");
+        let mut definition = PipelineDefinition::new(String::from("Raw")).expect("definition");
+        definition.output_directory = Some(PathBuf::from(OsString::from_vec(vec![0xff])));
+
+        let result = queue.fetch(definition);
+
+        assert!(result.is_ok());
         queue.shutdown().expect("shutdown");
     }
 

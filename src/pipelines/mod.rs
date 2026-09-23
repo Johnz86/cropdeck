@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 pub mod catalog;
+mod process;
 pub mod queue;
 pub mod service;
 
@@ -45,7 +46,7 @@ pub enum Trigger {
     AfterExport,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PipelineProgram {
     Protocol {
@@ -57,13 +58,13 @@ pub enum PipelineProgram {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Hash, Serialize, Deserialize)]
 pub struct StepEntry {
     pub enabled: bool,
     pub step: Value,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Hash, Serialize, Deserialize)]
 pub struct PipelineDefinition {
     pub id: PipelineId,
     pub name: String,

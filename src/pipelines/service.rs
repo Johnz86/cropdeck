@@ -2,20 +2,21 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
-use crossbeam_channel::{Receiver, Sender, TryRecvError};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use eframe::egui;
 use serde::Deserialize;
 use thiserror::Error;
 
 use super::PipelineProgram;
+use super::catalog::ProgramCatalog;
+use super::process::{PIPE_DRAIN_GRACE, kill_process_tree, pipeline_command};
 
 const SERVICE_TIMEOUT: Duration = Duration::from_secs(5);
 const SERVICE_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
-use super::catalog::ProgramCatalog;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ServiceRequestId(pub u64);
@@ -89,6 +90,8 @@ pub enum ServiceError {
     ExecutableNotFound(PathBuf),
     #[error("pipeline program did not respond within five seconds: {0}")]
     Timeout(PathBuf),
+    #[error("pipeline program exited but its child processes kept its pipes open: {0}")]
+    PipesHeldOpen(PathBuf),
 }
 
 pub struct ProgramService {
@@ -232,13 +235,8 @@ fn command(
         source,
     })?;
     let path = resolve_program(executable);
-    let mut command = Command::new(&path);
+    let mut command = pipeline_command(&path);
     command.current_dir(data_directory);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
     Ok((path, command))
 }
 
@@ -380,72 +378,90 @@ fn execute_with_timeout(
             path: path.to_path_buf(),
             source,
         })?;
-    let stdout = child.stdout.take().expect("stdout was piped");
-    let stderr = child.stderr.take().expect("stderr was piped");
-    let stdout_reader = thread::spawn(move || read_bounded(stdout));
-    let stderr_reader = thread::spawn(move || read_bounded(stderr));
+    let stdout = spawn_pipe_worker(child.stdout.take().expect("stdout was piped"), read_bounded);
+    let stderr = spawn_pipe_worker(child.stderr.take().expect("stderr was piped"), read_bounded);
     let writer = document.map(|document| {
-        let mut stdin = child
+        let stdin = child
             .stdin
             .take()
             .expect("stdin was piped for the document");
         let document = document.to_owned();
-        thread::spawn(move || stdin.write_all(document.as_bytes()))
+        spawn_pipe_worker(stdin, move |mut stdin| stdin.write_all(document.as_bytes()))
     });
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) if started.elapsed() < timeout => {
-                thread::sleep(Duration::from_millis(20));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break Err(ServiceError::Timeout(path.to_path_buf()));
-            }
-            Err(source) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break Err(ServiceError::Communicate {
-                    path: path.to_path_buf(),
-                    source,
-                });
-            }
-        }
-    };
-    let write_result = writer.map(|writer| writer.join());
-    let stdout_result = stdout_reader.join();
-    let stderr_result = stderr_reader.join();
-    let status = status?;
-    if let Some(write_result) = write_result {
-        let result = write_result
-            .map_err(|_| ServiceError::Program(String::from("pipeline input writer panicked")))?
-            .map_err(|source| ServiceError::Communicate {
-                path: path.to_path_buf(),
-                source,
-            });
-        if status.success() {
-            result?;
-        }
+    let status = wait_with_timeout(&mut child, path, timeout)?;
+    let deadline = Instant::now() + PIPE_DRAIN_GRACE;
+    let write_result = writer.map(|writer| receive_before(&writer, deadline, path));
+    let stdout = receive_before(&stdout, deadline, path)?;
+    let stderr = receive_before(&stderr, deadline, path)?;
+    if status.success()
+        && let Some(write_result) = write_result
+    {
+        write_result?;
     }
-    let stdout = stdout_result
-        .map_err(|_| ServiceError::Program(String::from("pipeline output reader panicked")))?
-        .map_err(|source| ServiceError::Communicate {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    let stderr = stderr_result
-        .map_err(|_| ServiceError::Program(String::from("pipeline error reader panicked")))?
-        .map_err(|source| ServiceError::Communicate {
-            path: path.to_path_buf(),
-            source,
-        })?;
     Ok(Output {
         status,
         stdout,
         stderr,
     })
+}
+
+fn spawn_pipe_worker<P, T>(
+    pipe: P,
+    work: impl FnOnce(P) -> std::io::Result<T> + Send + 'static,
+) -> Receiver<std::io::Result<T>>
+where
+    P: Send + 'static,
+    T: Send + 'static,
+{
+    let (sender, receiver) = crossbeam_channel::bounded(1);
+    thread::spawn(move || {
+        let _ = sender.send(work(pipe));
+    });
+    receiver
+}
+
+fn wait_with_timeout(
+    child: &mut Child,
+    path: &Path,
+    timeout: Duration,
+) -> Result<ExitStatus, ServiceError> {
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if started.elapsed() < timeout => thread::sleep(Duration::from_millis(20)),
+            Ok(None) => {
+                kill_process_tree(child);
+                let _ = child.wait();
+                return Err(ServiceError::Timeout(path.to_path_buf()));
+            }
+            Err(source) => {
+                kill_process_tree(child);
+                let _ = child.wait();
+                return Err(ServiceError::Communicate {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    }
+}
+
+fn receive_before<T>(
+    receiver: &Receiver<std::io::Result<T>>,
+    deadline: Instant,
+    path: &Path,
+) -> Result<T, ServiceError> {
+    match receiver.recv_deadline(deadline) {
+        Ok(result) => result.map_err(|source| ServiceError::Communicate {
+            path: path.to_path_buf(),
+            source,
+        }),
+        Err(RecvTimeoutError::Timeout) => Err(ServiceError::PipesHeldOpen(path.to_path_buf())),
+        Err(RecvTimeoutError::Disconnected) => Err(ServiceError::Program(String::from(
+            "pipeline pipe worker panicked",
+        ))),
+    }
 }
 
 fn read_bounded(mut input: impl Read) -> std::io::Result<Vec<u8>> {
@@ -481,6 +497,14 @@ mod tests {
         let mut permissions = fs::metadata(&path).expect("metadata").permissions();
         permissions.set_mode(0o755);
         fs::set_permissions(&path, permissions).expect("executable permissions");
+        while let Err(error) = Command::new(&path).arg("probe").status() {
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::ExecutableFileBusy,
+                "fake program starts"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
         path
     }
 
@@ -561,7 +585,7 @@ mod tests {
     #[test]
     fn stalled_program_is_killed_at_the_service_timeout() {
         let started = Instant::now();
-        let mut process = Command::new("/bin/sh");
+        let mut process = pipeline_command("/bin/sh");
         process.args(["-c", "exec sleep 3"]);
 
         let result = execute_with_timeout(
@@ -587,6 +611,38 @@ mod tests {
 
         assert!(output.status.success());
         assert_eq!(output.stdout, b"done");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stalled_program_with_a_grandchild_is_killed_at_the_service_timeout() {
+        let started = Instant::now();
+        let mut process = pipeline_command("/bin/sh");
+        process.args(["-c", "sleep 30; true"]);
+
+        let result = execute_with_timeout(
+            process,
+            Path::new("/bin/sh"),
+            None,
+            Duration::from_millis(100),
+        );
+
+        assert!(matches!(result, Err(ServiceError::Timeout(_))));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grandchild_holding_pipes_after_exit_is_abandoned_after_the_grace() {
+        let started = Instant::now();
+        let mut process = pipeline_command("/bin/sh");
+        process.args(["-c", "sleep 10 & exit 0"]);
+
+        let result =
+            execute_with_timeout(process, Path::new("/bin/sh"), None, Duration::from_secs(5));
+
+        assert!(matches!(result, Err(ServiceError::PipesHeldOpen(_))));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
