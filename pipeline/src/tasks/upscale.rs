@@ -18,7 +18,6 @@ use crate::inference::{
 use crate::progress::count_progress;
 use crate::tiling::{Tile, tile_grid};
 
-const TRANSPARENT_BLEED_RADIUS: u32 = 16;
 const DEFAULT_TILE_SIZE: NonZeroU32 = NonZeroU32::new(512).expect("tile size is non-zero");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -112,7 +111,7 @@ pub(crate) fn upscale(
     let session = models.session(asset)?;
     let opaque = is_opaque(&image);
     if !opaque {
-        bleed_transparent_colors(&mut image, TRANSPARENT_BLEED_RADIUS);
+        bleed_transparent_colors(&mut image, step.model.seamless_overlap());
     }
     let mut upscaled = upscale_color(&image, step, session, asset.name)?;
     if !opaque {
@@ -280,6 +279,23 @@ mod tests {
         assert_eq!(output.get_pixel(2, 30)[3], 0);
         assert_eq!(output.get_pixel(40, 30)[3], 255);
         assert_ne!(output.get_pixel(2, 30).0[..3], [0, 0, 0]);
+    }
+
+    #[test]
+    fn bleed_reaches_as_far_as_the_model_sees() {
+        let mut image = RgbaImage::from_pixel(48, 4, Rgba([0, 0, 0, 0]));
+        for y in 0..4 {
+            image.put_pixel(47, y, Rgba([200, 100, 50, 255]));
+        }
+        let step: UpscaleStep =
+            serde_json::from_str(r#"{"model":"realesr_general_x4v3"}"#).expect("valid");
+        let mut models = FakeModels::with_session(nearest_upscale_session(4));
+
+        let output = upscale(image, &step, &mut models).expect("upscale");
+
+        let far_transparent = output.get_pixel(4 * (47 - 36), 8);
+        assert_eq!(far_transparent[3], 0);
+        assert_eq!(far_transparent.0[..3], [200, 100, 50]);
     }
 
     #[test]

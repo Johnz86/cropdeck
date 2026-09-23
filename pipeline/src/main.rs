@@ -1,7 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
-use std::io::IsTerminal;
-use std::io::Read;
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -15,6 +14,7 @@ use cropdeck_pipeline::inference::OnnxModelProvider;
 use cropdeck_pipeline::llm::HttpChatClient;
 use cropdeck_pipeline::runner::{OnExists, Pipeline, RunEvent};
 use cropdeck_pipeline::spec::PipelineSpec;
+use serde::Serialize;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -117,17 +117,49 @@ fn main() -> ExitCode {
     }
 }
 
+struct EventLines<W> {
+    writer: W,
+    failure: Option<io::Error>,
+}
+
+impl<W: Write> EventLines<W> {
+    const fn new(writer: W) -> Self {
+        Self {
+            writer,
+            failure: None,
+        }
+    }
+
+    fn emit(&mut self, event: &impl Serialize) {
+        if self.failure.is_some() {
+            return;
+        }
+        let written = serde_json::to_writer(&mut self.writer, event)
+            .map_err(io::Error::from)
+            .and_then(|()| writeln!(self.writer))
+            .and_then(|()| self.writer.flush());
+        self.failure = written.err();
+    }
+
+    fn ensure_open(&mut self) -> Result<()> {
+        self.failure.take().map_or(Ok(()), |error| {
+            Err(error).context("standard output is closed")
+        })
+    }
+}
+
 fn describe() -> Result<()> {
-    println!("{}", serde_json::to_string(&catalog())?);
-    Ok(())
+    let mut events = EventLines::new(io::stdout());
+    events.emit(&catalog());
+    events.ensure_open()
 }
 
 fn validate(args: &ValidateArgs) -> ExitCode {
     match load_spec(&args.pipeline) {
         Ok(_) => ExitCode::SUCCESS,
         Err(error) => {
-            let message = serde_json::json!({ "error": format!("{error:#}") });
-            println!("{message}");
+            EventLines::new(io::stdout())
+                .emit(&serde_json::json!({ "error": format!("{error:#}") }));
             ExitCode::from(2)
         }
     }
@@ -150,12 +182,9 @@ fn run(args: &RunArgs, spec: &PipelineSpec, jobs: &[(PathBuf, PathBuf)]) -> Resu
     let chat = HttpChatClient::new();
     let mut pipeline = Pipeline::new(spec, &mut models, &chat);
     let mut failures = 0usize;
+    let mut events = EventLines::new(io::stdout());
     for (input, output) in jobs {
-        let mut emit = |event: RunEvent| {
-            if let Ok(line) = serde_json::to_string(&event) {
-                println!("{line}");
-            }
-        };
+        let mut emit = |event: RunEvent| events.emit(&event);
         match pipeline.run_with(input, output, args.on_exists, &mut emit) {
             Ok(report) => emit(RunEvent::JobFinished {
                 input: report.input,
@@ -172,6 +201,7 @@ fn run(args: &RunArgs, spec: &PipelineSpec, jobs: &[(PathBuf, PathBuf)]) -> Resu
                 });
             }
         }
+        events.ensure_open()?;
     }
     if failures > 0 {
         bail!("{failures} of {} inputs failed", jobs.len());
@@ -219,19 +249,17 @@ fn selected_assets(path: Option<&Path>) -> Result<Cow<'static, [&'static ModelAs
 
 fn fetch(args: &FetchArgs, assets: &[&'static ModelAsset]) -> Result<()> {
     let agent = http_agent();
+    let mut events = EventLines::new(io::stdout());
     for &asset in assets.iter() {
         let outcome = fetch_asset_with(
             &agent,
             &args.models.path,
             asset,
-            &mut |event: FetchEvent| {
-                if let Ok(line) = serde_json::to_string(&event) {
-                    println!("{line}");
-                }
-            },
+            &mut |event: FetchEvent| events.emit(&event),
         )
         .with_context(|| format!("failed to fetch model {}", asset.name))?;
         tracing::info!(model = asset.name, ?outcome, "model ready");
+        events.ensure_open()?;
     }
     Ok(())
 }
@@ -251,6 +279,48 @@ mod tests {
             on_exists: OnExists::Fail,
             inputs: inputs.iter().map(PathBuf::from).collect(),
         }
+    }
+
+    struct ClosedPipe {
+        attempts: usize,
+    }
+
+    impl Write for ClosedPipe {
+        fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
+            self.attempts += 1;
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn closed_output_is_reported_instead_of_panicking() {
+        let mut events = EventLines::new(ClosedPipe { attempts: 0 });
+
+        events.emit(&serde_json::json!({ "event": "job_started" }));
+        events.emit(&serde_json::json!({ "event": "job_finished" }));
+        let result = events.ensure_open();
+
+        assert!(result.is_err());
+        assert_eq!(events.writer.attempts, 1);
+        assert!(events.ensure_open().is_ok());
+    }
+
+    #[test]
+    fn open_output_receives_one_line_per_event() {
+        let mut events = EventLines::new(Vec::new());
+
+        events.emit(&serde_json::json!({ "event": "job_started" }));
+        events.emit(&serde_json::json!({ "event": "job_finished" }));
+
+        assert!(events.ensure_open().is_ok());
+        assert_eq!(
+            String::from_utf8(events.writer).expect("utf-8"),
+            "{\"event\":\"job_started\"}\n{\"event\":\"job_finished\"}\n"
+        );
     }
 
     #[test]

@@ -51,8 +51,10 @@ outward:
    a parallel scan.
 2. Each frontier pixel receives the rounded mean color of its already filled neighbors. Its alpha
    stays zero.
-3. The unvisited neighbors of the frontier form the next frontier. The process stops after 16
-   layers or when the frontier is empty.
+3. The unvisited neighbors of the frontier form the next frontier. The process stops when the
+   frontier is empty or after as many layers as the model's default tile overlap, 24 for
+   animevideov3 and 40 for general-x4v3, which covers the distance from which the network can
+   pull a color into a visible pixel.
 
 A single byte per pixel tracks whether it is empty, queued, or filled, and every pixel enters a
 frontier at most once, which makes the pass linear in the image size. The colors of one layer are

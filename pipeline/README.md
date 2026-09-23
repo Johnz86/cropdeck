@@ -110,13 +110,14 @@ set. `fill` crops the center to the target aspect ratio and produces exactly the
 
 `reasoning_effort` defaults to `none` because reasoning models such as Gemma 4 otherwise spend the
 whole token budget thinking and return empty content. The pipeline reports that case as an error
-that names the finish reason.
+that names the finish reason. A reply that stops because it reached `max_tokens` also fails the
+step instead of saving a cut-off caption, so long captions and structured outputs need a larger
+budget.
 
 `json_schema` takes a JSON Schema object and requests structured output through the OpenAI
 compatible `response_format` field with `strict` set, which LM Studio enforces during sampling.
 The trimmed reply is then written to `<stem><output_suffix>.json` instead of a text file, and a
-reply that is not valid JSON fails the step with the reply in the error. That usually means
-`max_tokens` cut the reply off, so long structured outputs need a larger budget. The prompt should
+reply that is not valid JSON fails the step with the reply in the error. The prompt should
 still describe the content that the schema asks for. Servers that implement strict mode as OpenAI
 does also require every object in the schema to set `additionalProperties` to `false` and to list
 all of its properties in `required`, as the comic example does.

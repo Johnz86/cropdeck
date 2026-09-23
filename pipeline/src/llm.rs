@@ -7,6 +7,8 @@ use ureq::Agent;
 use crate::error::PipelineError;
 use crate::http::http_agent;
 
+const TRUNCATED_FINISH_REASON: &str = "length";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningEffort {
@@ -154,13 +156,19 @@ fn completion_text(url: &str, body: &str) -> Result<String, PipelineError> {
             finish_reason: String::from("no choices"),
         });
     };
-    message
+    let content = message
         .content
         .map(|content| content.trim().to_owned())
-        .filter(|content| !content.is_empty())
-        .ok_or_else(|| PipelineError::EmptyCompletion {
+        .filter(|content| !content.is_empty());
+    match (content, finish_reason.as_deref()) {
+        (Some(reply), Some(TRUNCATED_FINISH_REASON)) => {
+            Err(PipelineError::TruncatedCompletion { reply })
+        }
+        (Some(reply), _) => Ok(reply),
+        (None, _) => Err(PipelineError::EmptyCompletion {
             finish_reason: finish_reason.unwrap_or_else(|| String::from("unspecified")),
-        })
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -229,6 +237,19 @@ mod tests {
             r#"{"choices":[{"message":{"content":"  A tankard. \n"},"finish_reason":"stop"}]}"#;
 
         assert_eq!(completion_text("url", body).expect("content"), "A tankard.");
+    }
+
+    #[test]
+    fn completion_text_rejects_replies_cut_off_by_the_token_limit() {
+        let body =
+            r#"{"choices":[{"message":{"content":"A tankard with a"},"finish_reason":"length"}]}"#;
+
+        let error = completion_text("url", body).expect_err("truncated content");
+
+        assert!(matches!(
+            error,
+            PipelineError::TruncatedCompletion { reply } if reply == "A tankard with a"
+        ));
     }
 
     #[test]

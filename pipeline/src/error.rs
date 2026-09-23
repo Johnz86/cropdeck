@@ -105,7 +105,10 @@ pub enum PipelineError {
     #[error("language model returned no text (finish reason: {finish_reason})")]
     EmptyCompletion { finish_reason: String },
 
-    #[error("language model reply is not valid JSON, possibly cut off by max_tokens: {reply}")]
+    #[error("language model reply was cut off by max_tokens: {reply}")]
+    TruncatedCompletion { reply: String },
+
+    #[error("language model reply is not valid JSON: {reply}")]
     NonJsonCompletion {
         reply: String,
         #[source]

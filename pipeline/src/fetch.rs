@@ -2,6 +2,7 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
+use std::time::Duration;
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -14,6 +15,9 @@ use crate::progress::byte_progress;
 use crate::staging::staging_file;
 
 const SHARED_FILE_MODE: u32 = 0o644;
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+const MINIMUM_DOWNLOAD_SECONDS: u64 = 300;
+const MINIMUM_DOWNLOAD_BYTES_PER_SECOND: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -39,15 +43,23 @@ pub enum FetchEvent {
 }
 
 pub trait ByteSource {
-    fn open(&self, url: &'static str) -> Result<Box<dyn Read + Send>, PipelineError>;
+    fn open(&self, asset: &'static ModelAsset) -> Result<Box<dyn Read + Send>, PipelineError>;
 }
 
 impl ByteSource for Agent {
-    fn open(&self, url: &'static str) -> Result<Box<dyn Read + Send>, PipelineError> {
-        let response = self.get(url).call().map_err(|source| PipelineError::Http {
-            url: url.to_owned(),
-            source: Box::new(source),
-        })?;
+    fn open(&self, asset: &'static ModelAsset) -> Result<Box<dyn Read + Send>, PipelineError> {
+        let url = asset.url;
+        let response = self
+            .get(url)
+            .config()
+            .timeout_recv_response(Some(RESPONSE_TIMEOUT))
+            .timeout_recv_body(Some(download_budget(asset.size_bytes)))
+            .build()
+            .call()
+            .map_err(|source| PipelineError::Http {
+                url: url.to_owned(),
+                source: Box::new(source),
+            })?;
         if !response.status().is_success() {
             return Err(PipelineError::HttpStatus {
                 url: url.to_owned(),
@@ -114,7 +126,7 @@ fn download(
     let mut writer = HashingWriter::new(BufWriter::new(file));
     let progress = byte_progress(asset.size_bytes, asset.name.to_owned());
     let mut received = 0u64;
-    let mut reader = progress.wrap_read(source.open(asset.url)?);
+    let mut reader = progress.wrap_read(source.open(asset)?);
     let mut buffer = [0u8; 64 * 1024];
     let copied = (|| -> io::Result<()> {
         loop {
@@ -138,6 +150,10 @@ fn download(
         source,
     })?;
     Ok(writer.hex_digest())
+}
+
+fn download_budget(size_bytes: u64) -> Duration {
+    Duration::from_secs(MINIMUM_DOWNLOAD_SECONDS + size_bytes / MINIMUM_DOWNLOAD_BYTES_PER_SECOND)
 }
 
 fn sha256_file(path: &Path) -> Result<String, PipelineError> {
@@ -218,10 +234,22 @@ mod tests {
     }
 
     impl ByteSource for StaticSource {
-        fn open(&self, _url: &'static str) -> Result<Box<dyn Read + Send>, PipelineError> {
+        fn open(&self, _asset: &'static ModelAsset) -> Result<Box<dyn Read + Send>, PipelineError> {
             self.opened.set(self.opened.get() + 1);
             Ok(Box::new(Cursor::new(self.payload)))
         }
+    }
+
+    #[test]
+    fn download_budget_allows_slow_links_but_stays_finite() {
+        let small = download_budget(5);
+        let large = download_budget(1_024 * 1_024 * 1_024);
+
+        assert_eq!(small, Duration::from_secs(MINIMUM_DOWNLOAD_SECONDS));
+        assert_eq!(
+            large,
+            Duration::from_secs(MINIMUM_DOWNLOAD_SECONDS + 16_384)
+        );
     }
 
     #[test]
