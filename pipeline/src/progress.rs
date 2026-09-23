@@ -3,13 +3,11 @@ use indicatif::{ProgressBar, ProgressStyle};
 const COUNT_TEMPLATE: &str = "{msg} [{bar:32}] {pos}/{len} ({eta})";
 const BYTES_TEMPLATE: &str = "{msg} [{bar:32}] {bytes}/{total_bytes} ({bytes_per_sec}, {eta})";
 
-#[must_use]
-pub fn count_progress(len: u64, message: String) -> ProgressBar {
+pub(crate) fn count_progress(len: u64, message: String) -> ProgressBar {
     styled(len, message, COUNT_TEMPLATE)
 }
 
-#[must_use]
-pub fn byte_progress(len: u64, message: String) -> ProgressBar {
+pub(crate) fn byte_progress(len: u64, message: String) -> ProgressBar {
     styled(len, message, BYTES_TEMPLATE)
 }
 

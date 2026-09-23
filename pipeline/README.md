@@ -16,8 +16,11 @@ next to the final image. Tasks can appear in any order and more than once.
 | `transcribe` | Captioning or text transcription through an OpenAI compatible vision LLM | `<stem>.txt` |
 | `save` | Writes a snapshot of the working image | `<stem><suffix>.<ext>` |
 
-The final working image is always written to the requested output path. JPEG outputs are
-flattened onto white because JPEG cannot store transparency.
+The final working image is always written to the requested output path, which must end in
+`.png`, `.jpg`, `.jpeg`, or `.webp`. PNG and WebP keep transparency, while JPEG outputs are
+flattened onto white. Inputs are decoded by content rather than extension, EXIF orientation is
+deliberately ignored so that crop and point coordinates match CropDeck's pixel space, and images
+above 268 million pixels (1 GiB as RGBA) are rejected instead of exhausting memory.
 
 ## Quick start
 
@@ -54,7 +57,7 @@ when any input fails, but it still processes the remaining inputs.
     "steps": [
         { "task": "remove_background", "model": "birefnet_lite", "point": { "x": 320, "y": 450 } },
         { "task": "trim", "margin": 8 },
-        { "task": "upscale", "model": "realesr_animevideov3_x4", "tile_size": 512, "tile_overlap": 24 },
+        { "task": "upscale", "model": "realesr_animevideov3_x4", "tile_size": 512 },
         { "task": "save", "suffix": "_4x" },
         { "task": "resize", "mode": "fit", "width": 2048, "height": 2048 },
         { "task": "estimate_depth", "resolution": 518, "output_suffix": "_depth" },
@@ -71,10 +74,10 @@ Every field except `task` has a default.
 | `crop` | `x`, `y`, `width`, `height`, all required |
 | `remove_background` | `model`: `birefnet_lite` (default), `isnet_general`, `isnet_anime`, `u2netp`; `point`: optional `{ "x", "y" }` in working image pixels |
 | `trim` | `margin`: `0` |
-| `upscale` | `model`: `realesr_animevideov3_x4` (default) or `realesr_general_x4v3`; `tile_size`: `512`; `tile_overlap`: `24` |
+| `upscale` | `model`: `realesr_animevideov3_x4` (default) or `realesr_general_x4v3`; `tile_size`: `512`; `tile_overlap`: `24` for the anime model and `40` for the general model, at most `tile_size` |
 | `resize` | `mode`: `fit` with `width` and/or `height` and `allow_enlarge` (`false`); `fill` or `stretch` with both `width` and `height` |
 | `estimate_depth` | `model`: `depth_anything_v2_small`; `resolution`: `518`; `output_suffix`: `_depth` |
-| `transcribe` | `endpoint`: `http://localhost:8000/v1`; `model`: `google/gemma-4-26b-a4b-qat`; `prompt`: a dataset caption prompt; `system_prompt`: none; `max_tokens`: `1024`; `temperature`: `0.2`; `reasoning_effort`: `none`; `max_image_edge`: `1024`; `timeout_seconds`: `300`; `output_suffix`: empty |
+| `transcribe` | `endpoint`: `http://localhost:8000/v1`; `model`: `google/gemma-4-26b-a4b-qat`; `prompt`: a dataset caption prompt; `system_prompt`: none; `max_tokens`: `1024`; `temperature`: `0.2`; `reasoning_effort`: `none`; `max_image_edge`: `1024` (the image is flattened onto white and sent as JPEG); `timeout_seconds`: `300`; `output_suffix`: empty |
 | `save` | `suffix`, required |
 
 `fit` keeps the aspect ratio inside the given bounds and never enlarges unless `allow_enlarge` is
@@ -85,8 +88,13 @@ set. `fill` crops the center to the target aspect ratio and produces exactly the
 whole token budget thinking and return empty content. The pipeline reports that case as an error
 that names the finish reason.
 
-Two outputs of the same job can never share a path, and no output may overwrite the input. The
-pipeline refuses such a job before writing the colliding file.
+Two outputs of the same job can never share a path, and no output may overwrite the input, even
+through `..` components or symbolic links, because paths are compared after canonicalization.
+The pipeline refuses such a job before writing the colliding file. Claimed paths are remembered for
+the whole invocation, so a later job cannot overwrite a side output of an earlier one either, and
+with `--output-dir` two inputs that would produce the same output name, such as `a/page.png` and
+`b/page.jpg`, are rejected before any job starts. Downloaded models are written with mode 0644 on
+Unix so that a shared models directory stays readable.
 
 ## Examples
 
@@ -100,7 +108,10 @@ pipeline refuses such a job before writing the colliding file.
 
 `cargo test -p cropdeck-pipeline` runs the unit tests with fake inference sessions and a fake chat
 client, so it needs neither models nor a network. The integration tests in `tests/real_models.rs`
-run the real models against the images in `.test-asset` and are ignored by default:
+run the real models against the images in `.test-asset` and are ignored by default. One of them
+checks that ISNet anime reproduces the reference cutouts that rembg publishes for its anime
+examples, which are expected in `.test-asset/reference` as `anime-girl-{1,2,3}.jpg` and
+`anime-girl-{1,2,3}.out.png` from `https://github.com/danielgatis/rembg/tree/main/examples`:
 
 ```shell
 cargo test --release -p cropdeck-pipeline --test real_models -- --ignored --test-threads=1
@@ -117,3 +128,4 @@ The transcription test additionally needs LM Studio serving `google/gemma-4-26b-
 | [Models](docs/models.md) | Registered models, tensor contracts, measured performance, licenses |
 | [Algorithms](docs/algorithms.md) | Mask handling, color bleed, tiling, resampling, depth quantization |
 | [Inference engine](docs/engine_guide.md) | ONNX Runtime setup, threading, hardware acceleration status |
+| [Roadmap](docs/roadmap.md) | Candidate tasks for future pipeline versions |

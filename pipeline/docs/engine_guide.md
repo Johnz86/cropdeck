@@ -13,8 +13,11 @@ operator sets, while ONNX Runtime runs every registered model unchanged.
 
 ## Session configuration
 
-Each session is created with graph optimization level 3 and as many intra-op threads as the
-machine reports through `available_parallelism`. Sessions are cached per model by
+Each session is created with graph optimization level 3 and one intra-op thread per physical
+core, as reported by `num_cpus::get_physical`. On the GB10, whose ten Cortex-X925 and ten
+Cortex-A725 cores have no SMT, ONNX Runtime's own default used fewer threads and a 2048 x 1024
+upscale with `realesr_general_x4v3` took 11.5 s instead of 9.0 s. On SMT machines the physical
+count matches ONNX Runtime's default, which avoids oversubscribing hyperthreads. Sessions are cached per model by
 `OnnxModelProvider`, so later steps and inputs reuse them. Jobs within one invocation run
 sequentially, since a single session already saturates all cores and running models side by side
 would only compete for them.

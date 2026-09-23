@@ -1,3 +1,4 @@
+use std::cell::{Ref, RefCell};
 use std::time::Duration;
 
 use crate::assets::ModelAsset;
@@ -5,7 +6,7 @@ use crate::error::PipelineError;
 use crate::inference::{InferenceSession, ModelProvider, Tensor};
 use crate::llm::{ChatClient, ChatRequest};
 
-pub struct FnSession<F>(F);
+pub(crate) struct FnSession<F>(pub(crate) F);
 
 impl<F> InferenceSession for FnSession<F>
 where
@@ -17,21 +18,21 @@ where
 }
 
 #[derive(Default)]
-pub struct FakeModels {
+pub(crate) struct FakeModels {
     session: Option<Box<dyn InferenceSession>>,
     loaded: Vec<&'static str>,
 }
 
 impl FakeModels {
-    pub fn with_session(session: impl InferenceSession + 'static) -> Self {
+    pub(crate) fn with_session(session: impl InferenceSession + 'static) -> Self {
         Self {
             session: Some(Box::new(session)),
             ..Self::default()
         }
     }
 
-    pub fn loaded(&self) -> Vec<&'static str> {
-        self.loaded.clone()
+    pub(crate) fn loaded(&self) -> &[&'static str] {
+        &self.loaded
     }
 }
 
@@ -52,64 +53,84 @@ impl ModelProvider for FakeModels {
     }
 }
 
-pub fn square_mask_session(side: usize) -> impl InferenceSession {
+fn spatial_size(input: &Tensor) -> (usize, usize) {
+    match *input.shape() {
+        [.., height, width] => (height, width),
+        _ => panic!("image tensors have spatial dimensions"),
+    }
+}
+
+pub(crate) fn square_mask_session(side: usize) -> impl InferenceSession {
     FnSession(move |_input: Tensor| {
+        let inside = |value: usize| (side / 4..3 * side / 4).contains(&value);
         let data = (0..side * side)
             .map(|index| {
-                let (x, y) = (index % side, index / side);
-                let inside =
-                    (side / 4..3 * side / 4).contains(&x) && (side / 4..3 * side / 4).contains(&y);
-                if inside { 20.0 } else { -20.0 }
+                if inside(index % side) && inside(index / side) {
+                    20.0
+                } else {
+                    -20.0
+                }
             })
             .collect();
-        Ok(Tensor::new(vec![1, 1, side, side], data))
+        Tensor::new(vec![1, 1, side, side], data)
     })
 }
 
-pub fn nearest_upscale_session(scale: usize) -> impl InferenceSession {
+pub(crate) fn nearest_upscale_session(scale: usize) -> impl InferenceSession {
     FnSession(move |input: Tensor| {
-        let (height, width) = input.spatial_size().expect("image tensor");
+        let (height, width) = spatial_size(&input);
         let (out_height, out_width) = (height * scale, width * scale);
-        let data = (0..3)
-            .flat_map(|channel| {
-                let plane = &input.data()[channel * height * width..(channel + 1) * height * width];
+        let data = input
+            .data()
+            .chunks_exact(height * width)
+            .flat_map(|plane| {
                 (0..out_height * out_width).map(move |index| {
                     let (x, y) = (index % out_width / scale, index / out_width / scale);
                     plane[y * width + x]
                 })
             })
             .collect();
-        Ok(Tensor::new(vec![1, 3, out_height, out_width], data))
+        Tensor::new(vec![1, 3, out_height, out_width], data)
     })
 }
 
-pub fn horizontal_ramp_session() -> impl InferenceSession {
+pub(crate) fn horizontal_ramp_session() -> impl InferenceSession {
     FnSession(|input: Tensor| {
-        let (height, width) = input.spatial_size().expect("image tensor");
+        let (height, width) = spatial_size(&input);
         let data = (0..height * width)
             .map(|index| (index % width) as f32)
             .collect();
-        Ok(Tensor::new(vec![1, height, width], data))
+        Tensor::new(vec![1, height, width], data)
     })
 }
 
-pub struct FakeChat {
+pub(crate) struct FakeChat {
     reply: &'static str,
+    requests: RefCell<Vec<(String, serde_json::Value)>>,
 }
 
 impl FakeChat {
-    pub const fn replying(reply: &'static str) -> Self {
-        Self { reply }
+    pub(crate) const fn replying(reply: &'static str) -> Self {
+        Self {
+            reply,
+            requests: RefCell::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn requests(&self) -> Ref<'_, Vec<(String, serde_json::Value)>> {
+        self.requests.borrow()
     }
 }
 
 impl ChatClient for FakeChat {
     fn complete(
         &self,
-        _endpoint: &str,
-        _request: &ChatRequest<'_>,
+        endpoint: &str,
+        request: &ChatRequest<'_>,
         _timeout: Duration,
     ) -> Result<String, PipelineError> {
+        let json = serde_json::to_value(request).expect("chat requests serialize");
+        self.requests.borrow_mut().push((endpoint.to_owned(), json));
         Ok(self.reply.to_owned())
     }
 }

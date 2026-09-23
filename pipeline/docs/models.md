@@ -45,8 +45,27 @@ release build, first run including model loading.
 | `upscale` with `realesr_animevideov3_x4` | 730 x 660 | 1.3 s | 0.38 GB |
 | `upscale` with `realesr_animevideov3_x4` | 284 x 1494 cutout | 1.1 s | |
 | `upscale` with `realesr_general_x4v3` | 284 x 1494 cutout | 2.0 s | |
+| `upscale` with `realesr_animevideov3_x4` | 3544 x 1484 cutout | 12.5 s | 1.0 GB |
 | `estimate_depth` | 2560 x 1440 | 0.74 s | |
 | `transcribe` caption with Gemma 4 26B A4B | 839 x 1285 cutout | 3.7 s | served by LM Studio |
+
+## Validation against references
+
+Each model family was checked against published reference data, which catches wrong
+normalization, activation, channel order, or tiling rather than judging visual quality.
+
+| Model | Reference | Result |
+| --- | --- | --- |
+| `realesr_animevideov3_x4` file | `reference/input-64x64.npy` and `output-64x64.npy` published with the ONNX export | Maximum absolute error 3.6e-6 |
+| `realesr_animevideov3_x4` pipeline | Single pass ONNX Runtime run on Real-ESRGAN's `inputs/OST_009.png`, 128 pixel tiles | Maximum difference of one level, which is rounding |
+| `realesr_general_x4v3` pipeline | Same comparison | Maximum difference of one level with the 40 pixel default overlap |
+| `isnet_anime` pipeline | rembg's published `examples/anime-girl-{1,2,3}.out.png` | Mean alpha error of 0.18 to 0.33 levels and IoU of 0.994 to 0.9997 |
+
+The rembg outputs match a Python replica of rembg's ISNet anime session exactly, which confirms
+that they were produced by that model. The ignored integration test
+`isnet_anime_reproduces_rembg_reference_masks` repeats the anime comparison. JPEG inputs decoded by
+the `image` crate differ from Pillow by up to four levels, so any comparison with Python tools must
+start from the same decoded pixels.
 
 ## Choosing a segmentation model
 
@@ -54,7 +73,9 @@ BiRefNet-lite produced the cleanest cutouts on the painted 3D concept sheets in 
 including open regions such as the inside of a tankard handle, and it is the default. ISNet
 general is five times faster with slightly softer edges. U2-Netp is the fastest but fills
 enclosed background regions. ISNet anime targets anime characters and flat cel shading. On
-painterly 3D renders its own probabilities stay low, so the cutout comes out semi-transparent.
+painterly 3D renders its own probabilities stay low, so the cutout comes out semi-transparent. On
+rembg's anime examples BiRefNet-lite agrees with ISNet anime at an IoU between 0.83 and 0.98 and
+keeps large flat areas such as dresses more solid, so both are worth trying on anime material.
 
 ## Choosing an upscaler
 

@@ -1,15 +1,15 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::path::{Path, PathBuf};
-use std::thread;
 
-use image::RgbImage;
+use image::RgbaImage;
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
 use rayon::prelude::*;
 
 use crate::assets::ModelAsset;
 use crate::error::PipelineError;
+use crate::geometry::BoundingBox;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tensor {
@@ -18,14 +18,26 @@ pub struct Tensor {
 }
 
 impl Tensor {
-    #[must_use]
-    pub fn new(shape: Vec<usize>, data: Vec<f32>) -> Self {
-        assert_eq!(
-            shape.iter().product::<usize>(),
-            data.len(),
-            "tensor shape must describe exactly the supplied elements"
-        );
-        Self { shape, data }
+    pub fn new(shape: Vec<usize>, data: Vec<f32>) -> Result<Self, PipelineError> {
+        if shape.iter().product::<usize>() != data.len() {
+            return Err(PipelineError::InvalidTensor {
+                shape: shape
+                    .iter()
+                    .map(|&dim| i64::try_from(dim).unwrap_or(i64::MAX))
+                    .collect(),
+                elements: data.len(),
+            });
+        }
+        Ok(Self { shape, data })
+    }
+
+    fn from_ort_parts(shape: &[i64], data: &[f32]) -> Result<Self, PipelineError> {
+        let dims: Option<Vec<usize>> = shape.iter().map(|&dim| usize::try_from(dim).ok()).collect();
+        let invalid = || PipelineError::InvalidTensor {
+            shape: shape.to_vec(),
+            elements: data.len(),
+        };
+        Self::new(dims.ok_or_else(invalid)?, data.to_vec())
     }
 
     #[must_use]
@@ -38,72 +50,92 @@ impl Tensor {
         &self.data
     }
 
-    #[must_use]
-    pub fn spatial_size(&self) -> Option<(usize, usize)> {
+    pub(crate) fn plane(
+        &self,
+        model: &'static str,
+        height: usize,
+        width: usize,
+    ) -> Result<&[f32], PipelineError> {
         match self.shape.as_slice() {
-            [.., height, width] => Some((*height, *width)),
-            _ => None,
+            [leading @ .., h, w]
+                if *h == height && *w == width && leading.iter().all(|&dim| dim == 1) =>
+            {
+                Ok(&self.data)
+            }
+            _ => Err(PipelineError::UnexpectedTensorShape {
+                model,
+                expected: "a single plane matching the model input size",
+                actual: self.shape.clone(),
+            }),
         }
-    }
-
-    #[must_use]
-    pub fn single_plane(&self) -> Option<&[f32]> {
-        let (height, width) = self.spatial_size()?;
-        let leading_dims_are_unit = self.shape[..self.shape.len() - 2]
-            .iter()
-            .all(|&dim| dim == 1);
-        leading_dims_are_unit.then(|| &self.data[..height * width])
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Normalization {
+pub(crate) struct Normalization {
     mean: [f32; 3],
     std: [f32; 3],
 }
 
 impl Normalization {
-    pub const UNIT_RANGE: Self = Self {
+    pub(crate) const UNIT_RANGE: Self = Self {
         mean: [0.0; 3],
         std: [1.0; 3],
     };
 
-    pub const IMAGENET: Self = Self {
+    pub(crate) const IMAGENET: Self = Self {
         mean: [0.485, 0.456, 0.406],
         std: [0.229, 0.224, 0.225],
     };
 
-    pub const IMAGENET_MEAN_ONLY: Self = Self {
+    pub(crate) const IMAGENET_MEAN_ONLY: Self = Self {
         mean: [0.485, 0.456, 0.406],
         std: [1.0; 3],
     };
 }
 
-#[must_use]
-pub fn rgb_to_nchw(image: &RgbImage, normalization: Normalization) -> Tensor {
-    let (width, height) = image.dimensions();
-    let plane_len = width as usize * height as usize;
+pub(crate) fn region_to_nchw(
+    image: &RgbaImage,
+    region: BoundingBox,
+    normalization: Normalization,
+) -> Tensor {
+    let (width, height) = (region.width as usize, region.height as usize);
+    let (left, top) = (region.x as usize, region.y as usize);
+    let source_stride = image.width() as usize * 4;
+    let plane_len = width * height;
     let mut data = vec![0.0f32; 3 * plane_len];
-    data.par_chunks_mut(plane_len.max(1))
+    data.par_chunks_mut(plane_len)
         .enumerate()
         .for_each(|(channel, plane)| {
             let scale = 1.0 / (255.0 * normalization.std[channel]);
             let offset = normalization.mean[channel] / normalization.std[channel];
             plane
-                .iter_mut()
-                .zip(image.as_raw().as_chunks::<3>().0)
-                .for_each(|(value, pixel)| *value = f32::from(pixel[channel]) * scale - offset);
+                .par_chunks_mut(width)
+                .enumerate()
+                .for_each(|(row, values)| {
+                    let start = (top + row) * source_stride + left * 4;
+                    let pixels = image.as_raw()[start..start + width * 4].as_chunks::<4>().0;
+                    for (value, pixel) in values.iter_mut().zip(pixels) {
+                        *value = f32::from(pixel[channel]) * scale - offset;
+                    }
+                });
         });
-    Tensor::new(vec![1, 3, height as usize, width as usize], data)
+    Tensor {
+        shape: vec![1, 3, height, width],
+        data,
+    }
 }
 
-#[must_use]
-pub fn unit_to_byte(value: f32) -> u8 {
+pub(crate) fn image_to_nchw(image: &RgbaImage, normalization: Normalization) -> Tensor {
+    let region = BoundingBox::new(0, 0, image.width(), image.height());
+    region_to_nchw(image, region, normalization)
+}
+
+pub(crate) fn unit_to_byte(value: f32) -> u8 {
     (value * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
-#[must_use]
-pub fn value_range(values: impl ParallelIterator<Item = f32>) -> (f32, f32) {
+pub(crate) fn value_range(values: impl ParallelIterator<Item = f32>) -> (f32, f32) {
     values
         .fold(
             || (f32::INFINITY, f32::NEG_INFINITY),
@@ -138,11 +170,10 @@ impl OnnxSession {
                 path: path.to_path_buf(),
             });
         }
-        let threads = thread::available_parallelism().map_or(1, |count| count.get());
         let session = Session::builder()?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(ort::Error::from)?
-            .with_intra_threads(threads)
+            .with_intra_threads(num_cpus::get_physical())
             .map_err(ort::Error::from)?
             .commit_from_file(path)?;
         let input_name = session
@@ -164,11 +195,7 @@ impl InferenceSession for OnnxSession {
             .session
             .run(ort::inputs![self.input_name.as_str() => value])?;
         let (shape, data) = outputs[0].try_extract_tensor::<f32>()?;
-        let shape = shape
-            .iter()
-            .map(|&dim| usize::try_from(dim).unwrap_or_default())
-            .collect();
-        Ok(Tensor::new(shape, data.to_vec()))
+        Tensor::from_ort_parts(shape, data)
     }
 }
 
@@ -207,41 +234,76 @@ impl ModelProvider for OnnxModelProvider {
 
 #[cfg(test)]
 mod tests {
+    use image::Rgba;
+    use tempfile::TempDir;
+
     use super::*;
 
-    #[test]
-    fn rgb_to_nchw_writes_planar_normalized_channels() {
-        let image = RgbImage::from_raw(2, 1, vec![255, 0, 51, 0, 255, 102]).expect("valid buffer");
+    fn assert_close(actual: &[f32], expected: &[f32]) {
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");
+        }
+    }
 
-        let tensor = rgb_to_nchw(&image, Normalization::UNIT_RANGE);
+    #[test]
+    fn image_to_nchw_writes_planar_normalized_channels() {
+        let image = RgbaImage::from_raw(2, 1, vec![255, 0, 51, 7, 0, 255, 102, 9]).expect("valid");
+
+        let tensor = image_to_nchw(&image, Normalization::UNIT_RANGE);
 
         assert_eq!(tensor.shape(), &[1, 3, 1, 2]);
-        let expected = [1.0, 0.0, 0.0, 1.0, 0.2, 0.4];
-        tensor
-            .data()
-            .iter()
-            .zip(expected)
-            .for_each(|(actual, expected)| assert!((actual - expected).abs() < 1e-6));
+        assert_close(tensor.data(), &[1.0, 0.0, 0.0, 1.0, 0.2, 0.4]);
     }
 
     #[test]
-    fn rgb_to_nchw_applies_mean_and_std() {
-        let image = RgbImage::from_pixel(1, 1, image::Rgb([255, 255, 255]));
+    fn region_to_nchw_reads_only_the_region() {
+        let image = RgbaImage::from_fn(4, 3, |x, y| Rgba([(x * 10 + y) as u8, 0, 0, 255]));
 
-        let tensor = rgb_to_nchw(&image, Normalization::IMAGENET);
+        let tensor = region_to_nchw(
+            &image,
+            BoundingBox::new(1, 1, 2, 2),
+            Normalization::UNIT_RANGE,
+        );
 
-        let expected_red = (1.0 - 0.485) / 0.229;
-        assert!((tensor.data()[0] - expected_red).abs() < 1e-5);
+        assert_eq!(tensor.shape(), &[1, 3, 2, 2]);
+        let expected: Vec<f32> = [11.0, 21.0, 12.0, 22.0].iter().map(|v| v / 255.0).collect();
+        assert_close(&tensor.data()[..4], &expected);
     }
 
     #[test]
-    fn single_plane_accepts_unit_leading_dimensions_only() {
-        let planar = Tensor::new(vec![1, 1, 2, 2], vec![0.0; 4]);
-        let multi_channel = Tensor::new(vec![1, 2, 1, 2], vec![0.0; 4]);
+    fn image_to_nchw_applies_mean_and_std() {
+        let image = RgbaImage::from_pixel(1, 1, Rgba([255, 255, 255, 255]));
 
-        assert_eq!(planar.single_plane().map(<[f32]>::len), Some(4));
-        assert!(multi_channel.single_plane().is_none());
-        assert_eq!(planar.spatial_size(), Some((2, 2)));
+        let tensor = image_to_nchw(&image, Normalization::IMAGENET);
+
+        assert_close(&tensor.data()[..1], &[(1.0 - 0.485) / 0.229]);
+    }
+
+    #[test]
+    fn tensor_rejects_inconsistent_and_negative_shapes() {
+        assert!(matches!(
+            Tensor::new(vec![2, 2], vec![0.0; 3]),
+            Err(PipelineError::InvalidTensor { elements: 3, .. })
+        ));
+        assert!(matches!(
+            Tensor::from_ort_parts(&[-1, 4], &[0.0; 4]),
+            Err(PipelineError::InvalidTensor { .. })
+        ));
+        assert!(Tensor::from_ort_parts(&[1, 4], &[0.0; 4]).is_ok());
+    }
+
+    #[test]
+    fn plane_accepts_unit_leading_dimensions_only() {
+        let planar = Tensor::new(vec![1, 1, 2, 2], vec![0.0; 4]).expect("valid");
+        let multi_channel = Tensor::new(vec![1, 2, 1, 2], vec![0.0; 4]).expect("valid");
+
+        assert_eq!(planar.plane("test", 2, 2).map(<[f32]>::len).ok(), Some(4));
+        assert!(planar.plane("test", 4, 1).is_err());
+        assert!(matches!(
+            multi_channel.plane("test", 1, 2),
+            Err(PipelineError::UnexpectedTensorShape { .. })
+        ));
     }
 
     #[test]
@@ -264,7 +326,8 @@ mod tests {
 
     #[test]
     fn missing_model_file_reports_fetch_hint() {
-        let mut provider = OnnxModelProvider::new(PathBuf::from("does-not-exist"));
+        let dir = TempDir::new().expect("temp dir");
+        let mut provider = OnnxModelProvider::new(dir.path().to_path_buf());
 
         let error = provider
             .session(&crate::assets::U2NETP)
@@ -272,11 +335,5 @@ mod tests {
             .expect("missing model must fail");
 
         assert!(matches!(error, PipelineError::ModelMissing { .. }));
-    }
-
-    #[test]
-    #[should_panic(expected = "tensor shape must describe exactly the supplied elements")]
-    fn tensor_rejects_mismatched_shape() {
-        let _ = Tensor::new(vec![2, 2], vec![0.0; 3]);
     }
 }

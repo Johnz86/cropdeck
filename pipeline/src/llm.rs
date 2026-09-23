@@ -110,10 +110,14 @@ impl ChatClient for HttpChatClient {
             .build()
             .send_json(request)
             .map_err(http_error)?;
-        let status = response.status().as_u16();
+        let status = response.status();
         let body = response.body_mut().read_to_string().map_err(http_error)?;
-        if !(200..300).contains(&status) {
-            return Err(PipelineError::HttpStatus { url, status, body });
+        if !status.is_success() {
+            return Err(PipelineError::HttpStatus {
+                url,
+                status: status.as_u16(),
+                body,
+            });
         }
         completion_text(&url, &body)
     }
@@ -125,16 +129,22 @@ fn completion_text(url: &str, body: &str) -> Result<String, PipelineError> {
             url: url.to_owned(),
             source,
         })?;
-    let choice = response.choices.into_iter().next();
-    let finish_reason = choice
-        .as_ref()
-        .and_then(|choice| choice.finish_reason.clone())
-        .unwrap_or_else(|| String::from("no choices"));
-    choice
-        .and_then(|choice| choice.message.content)
+    let Some(ChatChoice {
+        message,
+        finish_reason,
+    }) = response.choices.into_iter().next()
+    else {
+        return Err(PipelineError::EmptyCompletion {
+            finish_reason: String::from("no choices"),
+        });
+    };
+    message
+        .content
         .map(|content| content.trim().to_owned())
         .filter(|content| !content.is_empty())
-        .ok_or(PipelineError::EmptyCompletion { finish_reason })
+        .ok_or_else(|| PipelineError::EmptyCompletion {
+            finish_reason: finish_reason.unwrap_or_else(|| String::from("unspecified")),
+        })
 }
 
 #[cfg(test)]

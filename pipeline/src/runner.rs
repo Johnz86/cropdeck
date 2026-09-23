@@ -1,14 +1,13 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use image::RgbaImage;
+use image::{ImageFormat, RgbaImage};
 use serde::Serialize;
 
 use crate::error::PipelineError;
-use crate::imaging::{
-    crop, ensure_parent_dir, load_rgba, save_gray16, save_rgba, trim_transparent,
-};
+use crate::imaging::{crop, load_rgba, save_gray16, save_rgba, trim_transparent};
 use crate::inference::ModelProvider;
 use crate::llm::ChatClient;
 use crate::spec::{PipelineSpec, Step};
@@ -29,6 +28,7 @@ pub struct Pipeline<'a> {
     spec: &'a PipelineSpec,
     models: &'a mut dyn ModelProvider,
     chat: &'a dyn ChatClient,
+    claimed: HashSet<PathBuf>,
 }
 
 impl<'a> Pipeline<'a> {
@@ -37,16 +37,27 @@ impl<'a> Pipeline<'a> {
         models: &'a mut dyn ModelProvider,
         chat: &'a dyn ChatClient,
     ) -> Self {
-        Self { spec, models, chat }
+        Self {
+            spec,
+            models,
+            chat,
+            claimed: HashSet::new(),
+        }
     }
 
     pub fn run(&mut self, input: &Path, output: &Path) -> Result<JobReport, PipelineError> {
         let started = Instant::now();
-        let mut outputs = OutputSet::new(input, output)?;
+        let Self {
+            spec,
+            models,
+            chat,
+            claimed,
+        } = self;
+        let mut outputs = OutputSet::new(input, output, claimed)?;
         let mut image = load_rgba(input)?;
-        for step in self.spec.steps() {
+        for step in spec.steps() {
             let step_started = Instant::now();
-            image = self.apply(step, image, &mut outputs)?;
+            image = apply(step, image, &mut **models, *chat, &mut outputs)?;
             tracing::info!(
                 task = step.name(),
                 width = image.width(),
@@ -62,91 +73,110 @@ impl<'a> Pipeline<'a> {
             elapsed_ms: started.elapsed().as_millis(),
         })
     }
+}
 
-    fn apply(
-        &mut self,
-        step: &Step,
-        image: RgbaImage,
-        outputs: &mut OutputSet,
-    ) -> Result<RgbaImage, PipelineError> {
-        match step {
-            Step::Crop(bounds) => crop(&image, *bounds),
-            Step::RemoveBackground(settings) => remove_background(&image, settings, self.models),
-            Step::Trim(settings) => trim_transparent(&image, settings.margin()),
-            Step::Upscale(settings) => upscale(&image, settings, self.models),
-            Step::Resize(settings) => resize(&image, settings),
-            Step::EstimateDepth(settings) => {
-                let depth = estimate_depth(&image, settings, self.models)?;
-                save_gray16(&depth, &outputs.claim(settings.output_suffix(), "png")?)?;
-                Ok(image)
-            }
-            Step::Transcribe(settings) => {
-                let text = transcribe(&image, settings, self.chat)?;
-                write_text(&outputs.claim(settings.output_suffix(), "txt")?, &text)?;
-                Ok(image)
-            }
-            Step::Save(settings) => {
-                let extension = outputs.image_extension();
-                save_rgba(&image, &outputs.claim(settings.suffix(), &extension)?)?;
-                Ok(image)
-            }
+fn apply(
+    step: &Step,
+    image: RgbaImage,
+    models: &mut dyn ModelProvider,
+    chat: &dyn ChatClient,
+    outputs: &mut OutputSet<'_>,
+) -> Result<RgbaImage, PipelineError> {
+    match step {
+        Step::Crop(bounds) => crop(&image, *bounds),
+        Step::RemoveBackground(settings) => remove_background(image, settings, models),
+        Step::Trim(settings) => trim_transparent(&image, settings.margin()),
+        Step::Upscale(settings) => upscale(image, settings, models),
+        Step::Resize(settings) => resize(image, settings),
+        Step::EstimateDepth(settings) => {
+            let depth = estimate_depth(&image, settings, models)?;
+            save_gray16(
+                &depth,
+                &outputs.claim(settings.output_suffix(), Some("png"))?,
+            )?;
+            Ok(image)
+        }
+        Step::Transcribe(settings) => {
+            let text = transcribe(&image, settings, chat)?;
+            write_text(
+                &outputs.claim(settings.output_suffix(), Some("txt"))?,
+                &text,
+            )?;
+            Ok(image)
+        }
+        Step::Save(settings) => {
+            save_rgba(&image, &outputs.claim(settings.suffix(), None)?)?;
+            Ok(image)
         }
     }
 }
 
 fn write_text(path: &Path, text: &str) -> Result<(), PipelineError> {
-    ensure_parent_dir(path)?;
-    fs::write(path, format!("{text}\n")).map_err(|source| PipelineError::Io {
-        path: path.to_path_buf(),
-        source,
-    })
+    fs::write(path, format!("{text}\n")).map_err(PipelineError::io_at(path))
 }
 
-struct OutputSet {
+fn resolved(path: &Path) -> Result<PathBuf, PipelineError> {
+    match path.try_exists().map_err(PipelineError::io_at(path))? {
+        true => fs::canonicalize(path).map_err(PipelineError::io_at(path)),
+        false => Ok(path.to_path_buf()),
+    }
+}
+
+struct OutputSet<'a> {
     input: PathBuf,
+    directory: PathBuf,
+    stem: String,
+    extension: String,
     final_output: PathBuf,
+    claimed: &'a mut HashSet<PathBuf>,
     written: Vec<PathBuf>,
 }
 
-impl OutputSet {
-    fn new(input: &Path, output: &Path) -> Result<Self, PipelineError> {
-        let absolute = |path: &Path| {
-            std::path::absolute(path).map_err(|source| PipelineError::Io {
-                path: path.to_path_buf(),
-                source,
-            })
+impl<'a> OutputSet<'a> {
+    fn new(
+        input: &Path,
+        output: &Path,
+        claimed: &'a mut HashSet<PathBuf>,
+    ) -> Result<Self, PipelineError> {
+        let unsupported = || PipelineError::UnsupportedOutput(output.to_path_buf());
+        if !matches!(
+            ImageFormat::from_path(output),
+            Ok(ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP)
+        ) {
+            return Err(unsupported());
+        }
+        let (Some(file_name), Some(stem), Some(extension)) =
+            (output.file_name(), output.file_stem(), output.extension())
+        else {
+            return Err(unsupported());
         };
-        let input = absolute(input)?;
-        let final_output = absolute(output)?;
-        if input == final_output {
+        let input = fs::canonicalize(input).map_err(PipelineError::io_at(input))?;
+        let parent = output
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(PipelineError::io_at(parent))?;
+        let directory = fs::canonicalize(parent).map_err(PipelineError::io_at(parent))?;
+        let final_output = directory.join(file_name);
+        if resolved(&final_output)? == input {
             return Err(PipelineError::OutputCollision(output.to_path_buf()));
         }
         Ok(Self {
             input,
+            stem: stem.to_string_lossy().into_owned(),
+            extension: extension.to_string_lossy().into_owned(),
             final_output,
+            directory,
+            claimed,
             written: Vec::new(),
         })
     }
 
-    fn image_extension(&self) -> String {
-        self.final_output.extension().map_or_else(
-            || String::from("png"),
-            |ext| ext.to_string_lossy().into_owned(),
-        )
-    }
-
-    fn sibling(&self, suffix: &str, extension: &str) -> PathBuf {
-        let stem = self
-            .final_output
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        self.final_output
-            .with_file_name(format!("{stem}{suffix}.{extension}"))
-    }
-
-    fn claim(&mut self, suffix: &str, extension: &str) -> Result<PathBuf, PipelineError> {
-        let path = self.sibling(suffix, extension);
+    fn claim(&mut self, suffix: &str, extension: Option<&str>) -> Result<PathBuf, PipelineError> {
+        let extension = extension.unwrap_or(&self.extension);
+        let path = self
+            .directory
+            .join(format!("{}{suffix}.{extension}", self.stem));
         if path == self.final_output {
             return Err(PipelineError::OutputCollision(path));
         }
@@ -158,7 +188,7 @@ impl OutputSet {
     }
 
     fn register(&mut self, path: PathBuf) -> Result<PathBuf, PipelineError> {
-        if path == self.input || self.written.contains(&path) {
+        if resolved(&path)? == self.input || !self.claimed.insert(path.clone()) {
             return Err(PipelineError::OutputCollision(path));
         }
         self.written.push(path.clone());
@@ -308,6 +338,112 @@ mod tests {
         let result = run(r#"{"version":1,"steps":[]}"#, &mut models, &input, &input);
 
         assert!(matches!(result, Err(PipelineError::OutputCollision(_))));
+    }
+
+    #[test]
+    fn refuses_to_overwrite_input_through_parent_components() {
+        let dir = TempDir::new().expect("temp dir");
+        let input = write_input(&dir, 4, 4);
+        let sneaky = dir.path().join("nested").join("..").join("input.png");
+        let mut models = FakeModels::default();
+
+        let result = run(r#"{"version":1,"steps":[]}"#, &mut models, &input, &sneaky);
+
+        assert!(matches!(result, Err(PipelineError::OutputCollision(_))));
+        assert!(image::open(&input).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_output_symlinked_to_input() {
+        let dir = TempDir::new().expect("temp dir");
+        let input = write_input(&dir, 4, 4);
+        let link = dir.path().join("link.png");
+        std::os::unix::fs::symlink(&input, &link).expect("symlink");
+        let mut models = FakeModels::default();
+
+        let result = run(r#"{"version":1,"steps":[]}"#, &mut models, &input, &link);
+
+        assert!(matches!(result, Err(PipelineError::OutputCollision(_))));
+    }
+
+    #[test]
+    fn side_outputs_cannot_collide_across_jobs() {
+        let dir = TempDir::new().expect("temp dir");
+        let first = write_input(&dir, 4, 4);
+        let second = dir.path().join("other.png");
+        fs::copy(&first, &second).expect("second input");
+        let spec =
+            PipelineSpec::from_json(r#"{"version":1,"steps":[{"task":"save","suffix":"_4x"}]}"#)
+                .expect("valid spec");
+        let mut models = FakeModels::default();
+        let chat = FakeChat::replying("unused");
+        let mut pipeline = Pipeline::new(&spec, &mut models, &chat);
+        let out = dir.path().join("out");
+
+        pipeline
+            .run(&first, &out.join("a.png"))
+            .expect("first job succeeds");
+        let result = pipeline.run(&second, &out.join("a_4x.png"));
+
+        assert!(matches!(result, Err(PipelineError::OutputCollision(_))));
+    }
+
+    #[test]
+    fn missing_input_creates_no_output_directory() {
+        let dir = TempDir::new().expect("temp dir");
+        let output = dir.path().join("never").join("result.png");
+        let mut models = FakeModels::default();
+
+        let result = run(
+            r#"{"version":1,"steps":[]}"#,
+            &mut models,
+            &dir.path().join("missing.png"),
+            &output,
+        );
+
+        assert!(matches!(result, Err(PipelineError::Io { .. })));
+        assert!(!dir.path().join("never").exists());
+    }
+
+    #[test]
+    fn rejects_outputs_without_supported_image_extension() {
+        let dir = TempDir::new().expect("temp dir");
+        let input = write_input(&dir, 4, 4);
+        let mut models = FakeModels::default();
+
+        for output in ["result", "result.txt", "result.gif"] {
+            let result = run(
+                r#"{"version":1,"steps":[]}"#,
+                &mut models,
+                &input,
+                &dir.path().join(output),
+            );
+
+            assert!(matches!(result, Err(PipelineError::UnsupportedOutput(_))));
+        }
+    }
+
+    #[test]
+    fn webp_outputs_keep_transparency_for_snapshots() {
+        let dir = TempDir::new().expect("temp dir");
+        let input = write_input(&dir, 64, 64);
+        let output = dir.path().join("result.webp");
+        let mut models = FakeModels::with_session(square_mask_session(1024));
+        let spec = r#"{"version":1,"steps":[
+            {"task":"remove_background"},
+            {"task":"save","suffix":"_cutout"}
+        ]}"#;
+
+        let report = run(spec, &mut models, &input, &output).expect("pipeline succeeds");
+
+        assert_eq!(
+            file_names(&report),
+            vec!["result_cutout.webp", "result.webp"]
+        );
+        let decoded = image::open(&output).expect("webp").into_rgba8();
+        assert_eq!(decoded.get_pixel(0, 0)[3], 0);
+        assert_eq!(decoded.get_pixel(32, 32)[3], 255);
     }
 
     #[test]

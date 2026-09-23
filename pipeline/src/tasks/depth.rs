@@ -8,21 +8,22 @@ use serde::Deserialize;
 use crate::assets::{self, ModelAsset};
 use crate::error::PipelineError;
 use crate::geometry::Dimensions;
-use crate::imaging::{Gray16Image, resized, resized_f32_plane, split_alpha};
-use crate::inference::{ModelProvider, Normalization, rgb_to_nchw, value_range};
+use crate::imaging::{Gray16Image, resized_color_channels, resized_f32_plane};
+use crate::inference::{ModelProvider, Normalization, image_to_nchw, value_range};
 
 const PATCH_SIZE: u32 = 14;
+const MAX_ASPECT_RATIO: u32 = 4;
+const DEFAULT_RESOLUTION: NonZeroU32 = NonZeroU32::new(518).expect("resolution is non-zero");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DepthModel {
+pub(crate) enum DepthModel {
     #[default]
     DepthAnythingV2Small,
 }
 
 impl DepthModel {
-    #[must_use]
-    pub const fn asset(self) -> &'static ModelAsset {
+    pub(crate) const fn asset(self) -> &'static ModelAsset {
         match self {
             Self::DepthAnythingV2Small => &assets::DEPTH_ANYTHING_V2_SMALL,
         }
@@ -30,13 +31,10 @@ impl DepthModel {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DepthStep {
-    #[serde(default)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct DepthStep {
     model: DepthModel,
-    #[serde(default = "DepthStep::default_resolution")]
     resolution: NonZeroU32,
-    #[serde(default = "DepthStep::default_suffix")]
     output_suffix: String,
 }
 
@@ -44,63 +42,48 @@ impl Default for DepthStep {
     fn default() -> Self {
         Self {
             model: DepthModel::default(),
-            resolution: Self::default_resolution(),
-            output_suffix: Self::default_suffix(),
+            resolution: DEFAULT_RESOLUTION,
+            output_suffix: String::from("_depth"),
         }
     }
 }
 
 impl DepthStep {
-    const fn default_resolution() -> NonZeroU32 {
-        NonZeroU32::new(518).expect("default resolution is non-zero")
-    }
-
-    fn default_suffix() -> String {
-        String::from("_depth")
-    }
-
-    #[must_use]
-    pub const fn model(&self) -> DepthModel {
+    pub(crate) const fn model(&self) -> DepthModel {
         self.model
     }
 
-    #[must_use]
-    pub fn output_suffix(&self) -> &str {
+    pub(crate) fn output_suffix(&self) -> &str {
         &self.output_suffix
     }
 }
 
-pub fn estimate_depth(
+pub(crate) fn estimate_depth(
     image: &RgbaImage,
     step: &DepthStep,
     models: &mut dyn ModelProvider,
 ) -> Result<Gray16Image, PipelineError> {
     let dimensions = Dimensions::of(image);
-    if dimensions.is_empty() {
-        return Err(PipelineError::EmptyImage);
-    }
-    let (rgb, alpha) = split_alpha(image);
     let model_size = model_input_size(dimensions, step.resolution.get());
-    let model_input = resized(&rgb, model_size, FilterType::CatmullRom)?;
+    let model_input = resized_color_channels(image, model_size, FilterType::CatmullRom)?;
     let asset = step.model.asset();
     let output = models
         .session(asset)?
-        .run(rgb_to_nchw(&model_input, Normalization::IMAGENET))?;
-    let expected = (model_size.height as usize, model_size.width as usize);
-    let plane = output
-        .single_plane()
-        .filter(|_| output.spatial_size() == Some(expected))
-        .ok_or_else(|| PipelineError::UnexpectedTensorShape {
-            model: asset.name,
-            expected: "a single disparity plane matching the input size",
-            actual: output.shape().to_vec(),
-        })?;
+        .run(image_to_nchw(&model_input, Normalization::IMAGENET))?;
+    let plane = output.plane(
+        asset.name,
+        model_size.height as usize,
+        model_size.width as usize,
+    )?;
     let disparity = resized_f32_plane(plane, model_size, dimensions)?;
-    Ok(quantize_visible(&disparity, alpha.as_raw(), dimensions))
+    Ok(quantize_visible(&disparity, image, dimensions))
 }
 
 fn model_input_size(source: Dimensions, resolution: u32) -> Dimensions {
-    let scale = f64::from(resolution) / f64::from(source.width.min(source.height));
+    let short = f64::from(source.width.min(source.height));
+    let long = f64::from(source.width.max(source.height));
+    let long_limit = f64::from(resolution) * f64::from(MAX_ASPECT_RATIO);
+    let scale = (f64::from(resolution) / short).min(long_limit / long);
     let snap = |extent: u32| {
         let patches = (f64::from(extent) * scale / f64::from(PATCH_SIZE)).round() as u32;
         patches.max(1) * PATCH_SIZE
@@ -108,19 +91,20 @@ fn model_input_size(source: Dimensions, resolution: u32) -> Dimensions {
     Dimensions::new(snap(source.width), snap(source.height))
 }
 
-fn quantize_visible(disparity: &[f32], alpha: &[u8], dimensions: Dimensions) -> Gray16Image {
+fn quantize_visible(disparity: &[f32], image: &RgbaImage, dimensions: Dimensions) -> Gray16Image {
+    let coverage = || image.par_chunks_exact(4).map(|pixel| pixel[3]);
     let (min, max) = value_range(
         disparity
             .par_iter()
-            .zip(alpha)
-            .filter(|(_, coverage)| **coverage > 0)
+            .zip(coverage())
+            .filter(|(_, alpha)| *alpha > 0)
             .map(|(value, _)| *value),
     );
     let range = (max - min).max(f32::EPSILON);
     let levels = disparity
         .par_iter()
-        .zip(alpha)
-        .map(|(&value, &coverage)| match coverage {
+        .zip(coverage())
+        .map(|(&value, alpha)| match alpha {
             0 => 0,
             _ => (((value - min) / range).clamp(0.0, 1.0) * f32::from(u16::MAX)).round() as u16,
         })
@@ -147,6 +131,10 @@ mod tests {
             Dimensions::new(518, 686)
         );
         assert_eq!(
+            model_input_size(Dimensions::new(10000, 10), 518),
+            Dimensions::new(2072, 14)
+        );
+        assert_eq!(
             model_input_size(Dimensions::new(1, 1), 1),
             Dimensions::new(14, 14)
         );
@@ -166,7 +154,7 @@ mod tests {
         assert_eq!(depth.dimensions(), (60, 30));
         assert!(depth.get_pixel(0, 15)[0] < 2000);
         assert!(depth.get_pixel(59, 15)[0] > 63000);
-        assert_eq!(models.loaded(), vec!["depth-anything-v2-small"]);
+        assert_eq!(models.loaded(), ["depth-anything-v2-small"]);
     }
 
     #[test]

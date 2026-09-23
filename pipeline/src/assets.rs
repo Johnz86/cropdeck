@@ -7,7 +7,7 @@ pub struct ModelAsset {
     pub size_bytes: u64,
 }
 
-pub static U2NETP: ModelAsset = ModelAsset {
+pub(crate) static U2NETP: ModelAsset = ModelAsset {
     name: "u2netp",
     relative_path: "segmenters/u2netp.onnx",
     url: "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx",
@@ -15,7 +15,7 @@ pub static U2NETP: ModelAsset = ModelAsset {
     size_bytes: 4_574_861,
 };
 
-pub static ISNET_ANIME: ModelAsset = ModelAsset {
+pub(crate) static ISNET_ANIME: ModelAsset = ModelAsset {
     name: "isnet-anime",
     relative_path: "segmenters/isnet-anime.onnx",
     url: "https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-anime.onnx",
@@ -23,7 +23,7 @@ pub static ISNET_ANIME: ModelAsset = ModelAsset {
     size_bytes: 176_069_933,
 };
 
-pub static ISNET_GENERAL: ModelAsset = ModelAsset {
+pub(crate) static ISNET_GENERAL: ModelAsset = ModelAsset {
     name: "isnet-general-use",
     relative_path: "segmenters/isnet-general-use.onnx",
     url: "https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx",
@@ -31,7 +31,7 @@ pub static ISNET_GENERAL: ModelAsset = ModelAsset {
     size_bytes: 178_648_008,
 };
 
-pub static BIREFNET_LITE: ModelAsset = ModelAsset {
+pub(crate) static BIREFNET_LITE: ModelAsset = ModelAsset {
     name: "birefnet-lite",
     relative_path: "segmenters/birefnet-lite.onnx",
     url: "https://huggingface.co/onnx-community/BiRefNet_lite-ONNX/resolve/main/onnx/model.onnx",
@@ -39,7 +39,7 @@ pub static BIREFNET_LITE: ModelAsset = ModelAsset {
     size_bytes: 224_005_088,
 };
 
-pub static REALESR_ANIMEVIDEOV3_X4: ModelAsset = ModelAsset {
+pub(crate) static REALESR_ANIMEVIDEOV3_X4: ModelAsset = ModelAsset {
     name: "realesr-animevideov3-x4",
     relative_path: "upscalers/realesr-animevideov3-x4.onnx",
     url: "https://huggingface.co/skillsafe-ai/realesr-animevideov3/resolve/main/model.onnx",
@@ -47,7 +47,7 @@ pub static REALESR_ANIMEVIDEOV3_X4: ModelAsset = ModelAsset {
     size_bytes: 2_492_908,
 };
 
-pub static REALESR_GENERAL_X4V3: ModelAsset = ModelAsset {
+pub(crate) static REALESR_GENERAL_X4V3: ModelAsset = ModelAsset {
     name: "realesr-general-x4v3",
     relative_path: "upscalers/realesr-general-x4v3.onnx",
     url: "https://huggingface.co/CoderViking/realesr-general-x4v3-onnx/resolve/main/realesr-general-x4v3.onnx",
@@ -55,7 +55,7 @@ pub static REALESR_GENERAL_X4V3: ModelAsset = ModelAsset {
     size_bytes: 4_866_417,
 };
 
-pub static DEPTH_ANYTHING_V2_SMALL: ModelAsset = ModelAsset {
+pub(crate) static DEPTH_ANYTHING_V2_SMALL: ModelAsset = ModelAsset {
     name: "depth-anything-v2-small",
     relative_path: "depth/depth-anything-v2-small.onnx",
     url: "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx",

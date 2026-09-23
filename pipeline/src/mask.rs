@@ -1,57 +1,58 @@
 use image::GrayImage;
 use rayon::prelude::*;
 
-use crate::error::PipelineError;
 use crate::geometry::{Dimensions, Point2D, neighbor_indices};
 use crate::inference::{unit_to_byte, value_range};
 
+const MIN_DISCRIMINATING_RANGE: f32 = 1e-6;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MaskActivation {
+pub(crate) enum MaskActivation {
     Sigmoid,
     MinMax,
 }
 
-#[must_use]
-pub fn probabilities_to_mask(
+pub(crate) fn probabilities_to_mask(
     values: &[f32],
     size: Dimensions,
     activation: MaskActivation,
 ) -> GrayImage {
-    let (min, max) = match activation {
-        MaskActivation::Sigmoid => (0.0, 1.0),
-        MaskActivation::MinMax => value_range(values.par_iter().copied()),
+    let bytes = match activation {
+        MaskActivation::Sigmoid => values
+            .par_iter()
+            .map(|&logit| unit_to_byte(1.0 / (1.0 + (-logit).exp())))
+            .collect(),
+        MaskActivation::MinMax => {
+            let (min, max) = value_range(values.par_iter().copied());
+            let range = max - min;
+            if range < MIN_DISCRIMINATING_RANGE {
+                vec![u8::MAX; values.len()]
+            } else {
+                values
+                    .par_iter()
+                    .map(|&value| unit_to_byte((value - min) / range))
+                    .collect()
+            }
+        }
     };
-    let range = (max - min).max(f32::EPSILON);
-    let bytes = values
-        .par_iter()
-        .map(|&value| {
-            let probability = match activation {
-                MaskActivation::Sigmoid => 1.0 / (1.0 + (-value).exp()),
-                MaskActivation::MinMax => (value - min) / range,
-            };
-            unit_to_byte(probability)
-        })
-        .collect();
     GrayImage::from_raw(size.width, size.height, bytes).expect("mask buffer matches dimensions")
 }
 
-pub fn isolate_component_at(
+pub(crate) fn suppress_below(mask: &mut GrayImage, floor: u8) {
+    mask.par_iter_mut()
+        .filter(|value| **value < floor)
+        .for_each(|value| *value = 0);
+}
+
+pub(crate) fn isolate_component_at(
     mask: &GrayImage,
     point: Point2D,
     threshold: u8,
-) -> Result<GrayImage, PipelineError> {
+) -> Option<GrayImage> {
     let dimensions = Dimensions::of(mask);
-    if !dimensions.contains(point) {
-        return Err(PipelineError::PointOutOfBounds {
-            point,
-            bounds: dimensions,
-        });
-    }
-    let width = dimensions.width as usize;
-    let height = dimensions.height as usize;
+    let (width, height) = (dimensions.width as usize, dimensions.height as usize);
     let values = mask.as_raw();
-    let seed = nearest_foreground(mask, point, threshold)
-        .ok_or(PipelineError::NoForegroundAtPoint(point))?;
+    let seed = nearest_foreground(mask, point, threshold)?;
 
     let mut selected = vec![false; values.len()];
     let mut stack = vec![seed];
@@ -66,14 +67,11 @@ pub fn isolate_component_at(
     }
 
     let isolated = values
-        .iter()
+        .par_iter()
         .zip(&selected)
         .map(|(&value, &keep)| if keep { value } else { 0 })
         .collect();
-    Ok(
-        GrayImage::from_raw(dimensions.width, dimensions.height, isolated)
-            .expect("isolated mask matches dimensions"),
-    )
+    GrayImage::from_raw(dimensions.width, dimensions.height, isolated)
 }
 
 fn seed_search_radius(dimensions: Dimensions) -> u32 {
@@ -82,6 +80,9 @@ fn seed_search_radius(dimensions: Dimensions) -> u32 {
 
 fn nearest_foreground(mask: &GrayImage, point: Point2D, threshold: u8) -> Option<usize> {
     let dimensions = Dimensions::of(mask);
+    if !dimensions.contains(point) {
+        return None;
+    }
     let radius = seed_search_radius(dimensions);
     let left = point.x.saturating_sub(radius);
     let top = point.y.saturating_sub(radius);
@@ -98,18 +99,6 @@ fn nearest_foreground(mask: &GrayImage, point: Point2D, threshold: u8) -> Option
         .map(|(x, y)| y as usize * dimensions.width as usize + x as usize)
 }
 
-#[must_use]
-pub fn multiply_alpha(base: &GrayImage, coverage: &GrayImage) -> GrayImage {
-    let combined = base
-        .as_raw()
-        .iter()
-        .zip(coverage.as_raw())
-        .map(|(&a, &b)| ((u16::from(a) * u16::from(b) + 127) / 255) as u8)
-        .collect();
-    GrayImage::from_raw(base.width(), base.height(), combined)
-        .expect("alpha planes share dimensions")
-}
-
 #[cfg(test)]
 mod tests {
     use image::Luma;
@@ -118,8 +107,16 @@ mod tests {
 
     fn two_blob_mask() -> GrayImage {
         let mut mask = GrayImage::new(40, 20);
-        (2..8).for_each(|y| (2..8).for_each(|x| mask.put_pixel(x, y, Luma([255]))));
-        (10..18).for_each(|y| (25..35).for_each(|x| mask.put_pixel(x, y, Luma([200]))));
+        for y in 2..8 {
+            for x in 2..8 {
+                mask.put_pixel(x, y, Luma([255]));
+            }
+        }
+        for y in 10..18 {
+            for x in 25..35 {
+                mask.put_pixel(x, y, Luma([200]));
+            }
+        }
         mask
     }
 
@@ -146,6 +143,22 @@ mod tests {
     }
 
     #[test]
+    fn uniform_min_max_output_keeps_everything() {
+        let mask = probabilities_to_mask(&[0.7; 4], Dimensions::new(2, 2), MaskActivation::MinMax);
+
+        assert_eq!(mask.as_raw(), &vec![255; 4]);
+    }
+
+    #[test]
+    fn suppress_below_zeroes_only_faint_values() {
+        let mut mask = GrayImage::from_raw(4, 1, vec![0, 7, 8, 255]).expect("valid");
+
+        suppress_below(&mut mask, 8);
+
+        assert_eq!(mask.as_raw(), &vec![0, 0, 8, 255]);
+    }
+
+    #[test]
     fn isolate_keeps_only_clicked_component() {
         let mask = two_blob_mask();
 
@@ -166,27 +179,10 @@ mod tests {
     }
 
     #[test]
-    fn isolate_rejects_empty_neighborhood_and_out_of_bounds() {
+    fn isolate_finds_nothing_in_empty_neighborhood_or_outside() {
         let mask = GrayImage::new(100, 100);
 
-        assert!(matches!(
-            isolate_component_at(&mask, Point2D::new(50, 50), 128),
-            Err(PipelineError::NoForegroundAtPoint(_))
-        ));
-        assert!(matches!(
-            isolate_component_at(&mask, Point2D::new(100, 0), 128),
-            Err(PipelineError::PointOutOfBounds { .. })
-        ));
-    }
-
-    #[test]
-    fn multiply_alpha_combines_coverage() {
-        let base = GrayImage::from_raw(3, 1, vec![255, 128, 0]).expect("valid");
-        let coverage = GrayImage::from_raw(3, 1, vec![128, 255, 255]).expect("valid");
-
-        assert_eq!(
-            multiply_alpha(&base, &coverage).as_raw(),
-            &vec![128, 128, 0]
-        );
+        assert!(isolate_component_at(&mask, Point2D::new(50, 50), 128).is_none());
+        assert!(isolate_component_at(&two_blob_mask(), Point2D::new(400, 0), 128).is_none());
     }
 }

@@ -1,10 +1,14 @@
 use std::fmt::Write as _;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use tempfile::NamedTempFile;
+
+#[cfg(unix)]
+const SHARED_FILE_MODE: u32 = 0o644;
 use ureq::Agent;
 
 use crate::assets::ModelAsset;
@@ -29,11 +33,10 @@ impl ByteSource for Agent {
             url: url.to_owned(),
             source: Box::new(source),
         })?;
-        let status = response.status().as_u16();
-        if !(200..300).contains(&status) {
+        if !response.status().is_success() {
             return Err(PipelineError::HttpStatus {
                 url: url.to_owned(),
-                status,
+                status: response.status().as_u16(),
                 body: String::new(),
             });
         }
@@ -51,65 +54,60 @@ pub fn fetch_asset(
         return Ok(FetchOutcome::AlreadyPresent);
     }
     ensure_parent_dir(&path)?;
-    let partial = partial_path(&path);
-    let digest = download(source, asset, &partial)?;
+    let directory = path.parent().unwrap_or(models_dir);
+    let staging = staging_file(directory).map_err(PipelineError::io_at(directory))?;
+    let digest = download(source, asset, staging.as_file())?;
     if digest != asset.sha256 {
-        remove_quietly(&partial);
         return Err(PipelineError::ChecksumMismatch {
             path,
             expected: asset.sha256,
             actual: digest,
         });
     }
-    fs::rename(&partial, &path).map_err(|source| PipelineError::Io { path, source })?;
+    staging.persist(&path).map_err(|error| PipelineError::Io {
+        path,
+        source: error.error,
+    })?;
     Ok(FetchOutcome::Downloaded)
 }
 
-fn partial_path(path: &Path) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".part");
-    path.with_file_name(name)
+#[cfg(unix)]
+fn staging_file(directory: &Path) -> io::Result<NamedTempFile> {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(SHARED_FILE_MODE))
+        .tempfile_in(directory)
 }
 
-fn remove_quietly(path: &Path) {
-    if let Err(error) = fs::remove_file(path) {
-        tracing::warn!(path = %path.display(), %error, "failed to remove partial download");
-    }
+#[cfg(not(unix))]
+fn staging_file(directory: &Path) -> io::Result<NamedTempFile> {
+    NamedTempFile::new_in(directory)
 }
 
 fn download(
     source: &dyn ByteSource,
     asset: &'static ModelAsset,
-    destination: &Path,
+    file: &File,
 ) -> Result<String, PipelineError> {
-    let io_error = |source| PipelineError::Io {
-        path: destination.to_path_buf(),
-        source,
-    };
-    let file = File::create(destination).map_err(io_error)?;
     let mut writer = HashingWriter::new(BufWriter::new(file));
     let progress = byte_progress(asset.size_bytes, asset.name.to_owned());
     let copied = io::copy(
         &mut progress.wrap_read(source.open(asset.url)?),
         &mut writer,
-    );
+    )
+    .and_then(|_| writer.inner.flush());
     progress.finish_and_clear();
     copied.map_err(|source| PipelineError::Download {
         url: asset.url,
         source,
     })?;
-    writer.inner.flush().map_err(io_error)?;
     Ok(writer.hex_digest())
 }
 
 fn sha256_file(path: &Path) -> Result<String, PipelineError> {
-    let io_error = |source| PipelineError::Io {
-        path: path.to_path_buf(),
-        source,
-    };
-    let mut file = File::open(path).map_err(io_error)?;
+    let mut file = File::open(path).map_err(PipelineError::io_at(path))?;
     let mut writer = HashingWriter::new(io::sink());
-    io::copy(&mut file, &mut writer).map_err(io_error)?;
+    io::copy(&mut file, &mut writer).map_err(PipelineError::io_at(path))?;
     Ok(writer.hex_digest())
 }
 
@@ -152,6 +150,7 @@ impl<W: Write> Write for HashingWriter<W> {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::fs;
     use std::io::Cursor;
 
     use tempfile::TempDir;
@@ -206,6 +205,21 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn downloaded_models_are_readable_by_other_users() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().expect("temp dir");
+
+        fetch_asset(&StaticSource::new(b"hello"), dir.path(), &HELLO_ASSET).expect("download");
+
+        let mode = fs::metadata(dir.path().join("nested/hello.onnx"))
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o044, 0o044);
+    }
+
     #[test]
     fn corrupted_download_is_rejected_and_removed() {
         let dir = TempDir::new().expect("temp dir");
@@ -217,8 +231,10 @@ mod tests {
             result,
             Err(PipelineError::ChecksumMismatch { .. })
         ));
-        assert!(!dir.path().join("nested/hello.onnx").exists());
-        assert!(!dir.path().join("nested/hello.onnx.part").exists());
+        let leftovers = fs::read_dir(dir.path().join("nested"))
+            .expect("dir")
+            .count();
+        assert_eq!(leftovers, 0);
     }
 
     #[test]

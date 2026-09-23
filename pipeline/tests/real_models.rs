@@ -88,7 +88,46 @@ fn transcription_reads_sheet_labels() {
     let report = run(spec, "weapons.jpg", &output);
 
     let text = std::fs::read_to_string(&report.outputs[0]).expect("transcription");
-    ["Axe of Wind", "Blood Moon Dagger", "Thunder Sword"]
-        .iter()
-        .for_each(|label| assert!(text.contains(label), "missing {label} in {text}"));
+    for label in ["Axe of Wind", "Blood Moon Dagger", "Thunder Sword"] {
+        assert!(text.contains(label), "missing {label} in {text}");
+    }
+}
+
+#[test]
+#[ignore = "requires downloaded models and the rembg reference images in pipeline/.test-asset/reference"]
+fn isnet_anime_reproduces_rembg_reference_masks() {
+    let dir = TempDir::new().expect("temp dir");
+    let spec = r#"{"version":1,"steps":[{"task":"remove_background","model":"isnet_anime"}]}"#;
+
+    for index in 1..=3 {
+        let output = dir.path().join(format!("anime-girl-{index}.png"));
+        run(spec, &format!("reference/anime-girl-{index}.jpg"), &output);
+
+        let ours = image::open(&output).expect("output").into_rgba8();
+        let reference = image::open(
+            crate_path(".test-asset/reference").join(format!("anime-girl-{index}.out.png")),
+        )
+        .expect("reference")
+        .into_rgba8();
+        let alphas = || {
+            ours.pixels()
+                .zip(reference.pixels())
+                .map(|(a, b)| (a[3], b[3]))
+        };
+        let mean_error = alphas().map(|(a, b)| f64::from(a.abs_diff(b))).sum::<f64>()
+            / f64::from(ours.width() * ours.height());
+        let (both, either) = alphas().fold((0u32, 0u32), |(both, either), (a, b)| {
+            let (a, b) = (a >= 128, b >= 128);
+            (both + u32::from(a && b), either + u32::from(a || b))
+        });
+        let intersection_over_union = f64::from(both) / f64::from(either.max(1));
+        assert!(
+            mean_error < 1.0,
+            "image {index}: mean alpha error {mean_error}"
+        );
+        assert!(
+            intersection_over_union > 0.99,
+            "image {index}: IoU {intersection_over_union}"
+        );
+    }
 }

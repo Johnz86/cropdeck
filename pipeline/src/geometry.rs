@@ -28,6 +28,22 @@ impl Dimensions {
     }
 
     #[must_use]
+    pub const fn square(side: u32) -> Self {
+        Self::new(side, side)
+    }
+
+    #[must_use]
+    pub const fn scaled(self, factor: u32) -> Option<Self> {
+        match (
+            self.width.checked_mul(factor),
+            self.height.checked_mul(factor),
+        ) {
+            (Some(width), Some(height)) => Some(Self::new(width, height)),
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub fn of<P: image::Pixel>(image: &image::ImageBuffer<P, Vec<P::Subpixel>>) -> Self {
         Self::new(image.width(), image.height())
     }
@@ -108,7 +124,11 @@ const NEIGHBOR_OFFSETS: [(isize, isize); 8] = [
     (1, 1),
 ];
 
-pub fn neighbor_indices(index: usize, width: usize, height: usize) -> impl Iterator<Item = usize> {
+pub(crate) fn neighbor_indices(
+    index: usize,
+    width: usize,
+    height: usize,
+) -> impl Iterator<Item = usize> {
     let (x, y) = (index % width, index / width);
     NEIGHBOR_OFFSETS.into_iter().filter_map(move |(dx, dy)| {
         let nx = x.checked_add_signed(dx).filter(|&nx| nx < width)?;
@@ -145,6 +165,16 @@ mod tests {
         assert!(Dimensions::new(0, 5).is_empty());
         assert!(!Dimensions::new(3, 5).is_empty());
         assert_eq!(Dimensions::new(3, 5).pixel_count(), 15);
+    }
+
+    #[test]
+    fn scaled_detects_overflow() {
+        assert_eq!(
+            Dimensions::new(3, 5).scaled(4),
+            Some(Dimensions::new(12, 20))
+        );
+        assert_eq!(Dimensions::new(u32::MAX, 1).scaled(2), None);
+        assert_eq!(Dimensions::square(7), Dimensions::new(7, 7));
     }
 
     #[test]

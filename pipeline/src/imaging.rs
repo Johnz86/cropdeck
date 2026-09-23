@@ -2,43 +2,66 @@ use std::fs;
 use std::io::Cursor;
 use std::path::Path;
 
-use fast_image_resize::images::ImageRef;
+use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{
-    FilterType, IntoImageView, IntoImageViewMut, ResizeAlg, ResizeOptions, Resizer,
+    FilterType, IntoImageView, IntoImageViewMut, PixelType, ResizeAlg, ResizeOptions, Resizer,
 };
+use image::codecs::jpeg::JpegEncoder;
 use image::{
-    DynamicImage, GrayImage, ImageBuffer, ImageFormat, Luma, Pixel, Rgb, RgbImage, RgbaImage,
+    GrayImage, ImageBuffer, ImageFormat, ImageReader, Limits, Luma, Pixel, Rgb, RgbImage, RgbaImage,
 };
+use rayon::prelude::*;
 
 use crate::error::PipelineError;
 use crate::geometry::{BoundingBox, Dimensions, neighbor_indices};
 
-pub type Gray16Image = ImageBuffer<Luma<u16>, Vec<u16>>;
+pub(crate) type Gray16Image = ImageBuffer<Luma<u16>, Vec<u16>>;
 
+pub(crate) const MAX_PIXELS: usize = 1 << 28;
+const MAX_DECODE_BYTES_PER_PIXEL: u64 = 8;
 const JPEG_BACKGROUND: Rgb<u8> = Rgb([255, 255, 255]);
 
-pub fn load_rgba(path: &Path) -> Result<RgbaImage, PipelineError> {
-    let image = image::open(path).map_err(|source| PipelineError::OpenImage {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    Ok(image.into_rgba8())
+pub(crate) fn within_pixel_budget(dimensions: Dimensions) -> Result<Dimensions, PipelineError> {
+    if dimensions.pixel_count() > MAX_PIXELS {
+        return Err(PipelineError::ImageTooLarge {
+            dimensions,
+            limit: MAX_PIXELS,
+        });
+    }
+    Ok(dimensions)
 }
 
-pub fn ensure_parent_dir(path: &Path) -> Result<(), PipelineError> {
+pub(crate) fn load_rgba(path: &Path) -> Result<RgbaImage, PipelineError> {
+    let open_error = |source| PipelineError::OpenImage {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(MAX_PIXELS as u64 * MAX_DECODE_BYTES_PER_PIXEL);
+    let mut reader = ImageReader::open(path)
+        .and_then(ImageReader::with_guessed_format)
+        .map_err(PipelineError::io_at(path))?;
+    reader.limits(limits);
+    let image = reader.decode().map_err(open_error)?.into_rgba8();
+    let dimensions = Dimensions::of(&image);
+    if dimensions.is_empty() {
+        return Err(PipelineError::EmptyImage(path.to_path_buf()));
+    }
+    within_pixel_budget(dimensions)?;
+    Ok(image)
+}
+
+pub(crate) fn ensure_parent_dir(path: &Path) -> Result<(), PipelineError> {
     match path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
     {
-        Some(parent) => fs::create_dir_all(parent).map_err(|source| PipelineError::Io {
-            path: parent.to_path_buf(),
-            source,
-        }),
+        Some(parent) => fs::create_dir_all(parent).map_err(PipelineError::io_at(parent)),
         None => Ok(()),
     }
 }
 
-pub fn save_rgba(image: &RgbaImage, path: &Path) -> Result<(), PipelineError> {
+pub(crate) fn save_rgba(image: &RgbaImage, path: &Path) -> Result<(), PipelineError> {
     ensure_parent_dir(path)?;
     let result = match ImageFormat::from_path(path) {
         Ok(ImageFormat::Jpeg) => flatten_onto(image, JPEG_BACKGROUND).save(path),
@@ -50,7 +73,7 @@ pub fn save_rgba(image: &RgbaImage, path: &Path) -> Result<(), PipelineError> {
     })
 }
 
-pub fn save_gray16(image: &Gray16Image, path: &Path) -> Result<(), PipelineError> {
+pub(crate) fn save_gray16(image: &Gray16Image, path: &Path) -> Result<(), PipelineError> {
     ensure_parent_dir(path)?;
     image
         .save_with_format(path, ImageFormat::Png)
@@ -60,70 +83,67 @@ pub fn save_gray16(image: &Gray16Image, path: &Path) -> Result<(), PipelineError
         })
 }
 
-pub fn encode_png(image: &RgbaImage) -> Result<Vec<u8>, PipelineError> {
+pub(crate) fn encode_jpeg(image: &RgbImage, quality: u8) -> Result<Vec<u8>, PipelineError> {
     let mut encoded = Cursor::new(Vec::new());
-    DynamicImage::ImageRgba8(image.clone())
-        .write_to(&mut encoded, ImageFormat::Png)
+    JpegEncoder::new_with_quality(&mut encoded, quality)
+        .encode_image(image)
         .map_err(PipelineError::EncodeImage)?;
     Ok(encoded.into_inner())
 }
 
-#[must_use]
-pub fn flatten_onto(image: &RgbaImage, background: Rgb<u8>) -> RgbImage {
+pub(crate) fn flatten_onto(image: &RgbaImage, background: Rgb<u8>) -> RgbImage {
     let mut flattened = RgbImage::new(image.width(), image.height());
     flattened
-        .pixels_mut()
-        .zip(image.pixels())
+        .par_chunks_exact_mut(3)
+        .zip(image.par_chunks_exact(4))
         .for_each(|(target, source)| {
             let alpha = u32::from(source[3]);
-            *target = Rgb(std::array::from_fn(|channel| {
+            for (channel, value) in target.iter_mut().enumerate() {
                 let blended = u32::from(source[channel]) * alpha
                     + u32::from(background[channel]) * (255 - alpha);
-                ((blended + 127) / 255) as u8
-            }));
+                *value = ((blended + 127) / 255) as u8;
+            }
         });
     flattened
 }
 
-#[must_use]
-pub fn is_opaque(image: &RgbaImage) -> bool {
-    image.pixels().all(|pixel| pixel[3] == u8::MAX)
+pub(crate) fn is_opaque(image: &RgbaImage) -> bool {
+    image.par_chunks_exact(4).all(|pixel| pixel[3] == u8::MAX)
 }
 
-#[must_use]
-pub fn split_alpha(image: &RgbaImage) -> (RgbImage, GrayImage) {
-    let (width, height) = image.dimensions();
-    let pixel_count = Dimensions::new(width, height).pixel_count();
-    let mut rgb = Vec::with_capacity(pixel_count * 3);
-    let mut alpha = Vec::with_capacity(pixel_count);
-    image.pixels().for_each(|pixel| {
-        rgb.extend_from_slice(&pixel.0[..3]);
-        alpha.push(pixel[3]);
-    });
-    (
-        RgbImage::from_raw(width, height, rgb).expect("rgb buffer matches dimensions"),
-        GrayImage::from_raw(width, height, alpha).expect("alpha buffer matches dimensions"),
-    )
+pub(crate) fn alpha_plane(image: &RgbaImage) -> GrayImage {
+    let alpha = image.par_chunks_exact(4).map(|pixel| pixel[3]).collect();
+    GrayImage::from_raw(image.width(), image.height(), alpha)
+        .expect("alpha plane matches image dimensions")
 }
 
-#[must_use]
-pub fn with_alpha(rgb: &RgbImage, alpha: &GrayImage) -> RgbaImage {
+pub(crate) fn replace_alpha(image: &mut RgbaImage, alpha: &GrayImage) {
     assert_eq!(
-        rgb.dimensions(),
+        image.dimensions(),
         alpha.dimensions(),
-        "color and alpha planes must share dimensions"
+        "alpha plane must match image dimensions"
     );
-    let mut combined = RgbaImage::new(rgb.width(), rgb.height());
-    combined
-        .pixels_mut()
-        .zip(rgb.pixels().zip(alpha.pixels()))
-        .for_each(|(target, (color, coverage))| {
-            *target = image::Rgba([color[0], color[1], color[2], coverage[0]]);
-        });
-    combined
+    image
+        .par_chunks_exact_mut(4)
+        .zip(alpha.as_raw().par_iter())
+        .for_each(|(pixel, &value)| pixel[3] = value);
 }
 
-pub fn crop(image: &RgbaImage, bounds: BoundingBox) -> Result<RgbaImage, PipelineError> {
+pub(crate) fn multiply_alpha(image: &mut RgbaImage, coverage: &GrayImage) {
+    assert_eq!(
+        image.dimensions(),
+        coverage.dimensions(),
+        "coverage must match image dimensions"
+    );
+    image
+        .par_chunks_exact_mut(4)
+        .zip(coverage.as_raw().par_iter())
+        .for_each(|(pixel, &value)| {
+            pixel[3] = ((u16::from(pixel[3]) * u16::from(value) + 127) / 255) as u8;
+        });
+}
+
+pub(crate) fn crop(image: &RgbaImage, bounds: BoundingBox) -> Result<RgbaImage, PipelineError> {
     let dimensions = Dimensions::of(image);
     if bounds.width == 0 || bounds.height == 0 || !dimensions.encloses(bounds) {
         return Err(PipelineError::CropOutOfBounds {
@@ -137,12 +157,8 @@ pub fn crop(image: &RgbaImage, bounds: BoundingBox) -> Result<RgbaImage, Pipelin
     )
 }
 
-#[must_use]
-pub fn visible_bounds(image: &RgbaImage) -> Option<BoundingBox> {
+pub(crate) fn visible_bounds(image: &RgbaImage) -> Option<BoundingBox> {
     let width = image.width() as usize;
-    if width == 0 {
-        return None;
-    }
     let (pixels, _) = image.as_raw().as_chunks::<4>();
     let is_visible = |pixel: &[u8; 4]| pixel[3] > 0;
     let (left, top, right, bottom) = pixels
@@ -167,62 +183,79 @@ pub fn visible_bounds(image: &RgbaImage) -> Option<BoundingBox> {
     ))
 }
 
-pub fn trim_transparent(image: &RgbaImage, margin: u32) -> Result<RgbaImage, PipelineError> {
+pub(crate) fn trim_transparent(image: &RgbaImage, margin: u32) -> Result<RgbaImage, PipelineError> {
     let bounds = visible_bounds(image)
         .ok_or(PipelineError::FullyTransparent)?
         .expanded_within(margin, Dimensions::of(image));
     crop(image, bounds)
 }
 
-pub fn bleed_transparent_colors(image: &mut RgbaImage, radius: u32) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BleedState {
+    Empty,
+    Queued,
+    Filled,
+}
+
+pub(crate) fn bleed_transparent_colors(image: &mut RgbaImage, radius: u32) {
     let (width, height) = (image.width() as usize, image.height() as usize);
-    let mut filled: Vec<bool> = image.pixels().map(|pixel| pixel[3] > 0).collect();
-    let mut queued = filled.clone();
     let neighbors = |index: usize| neighbor_indices(index, width, height);
-    let mut frontier: Vec<usize> = (0..filled.len())
-        .filter(|&index| !filled[index] && neighbors(index).any(|neighbor| filled[neighbor]))
+    let mut states: Vec<BleedState> = image
+        .par_chunks_exact(4)
+        .map(|pixel| match pixel[3] {
+            0 => BleedState::Empty,
+            _ => BleedState::Filled,
+        })
         .collect();
-    frontier.iter().for_each(|&index| queued[index] = true);
+    let mut frontier: Vec<usize> = (0..states.len())
+        .into_par_iter()
+        .filter(|&index| {
+            states[index] == BleedState::Empty
+                && neighbors(index).any(|neighbor| states[neighbor] == BleedState::Filled)
+        })
+        .collect();
+    for &index in &frontier {
+        states[index] = BleedState::Queued;
+    }
 
     for _ in 0..radius {
         if frontier.is_empty() {
             break;
         }
+        let raw = image.as_raw();
         let colors: Vec<[u8; 3]> = frontier
-            .iter()
+            .par_iter()
             .map(|&index| {
-                let (sum, count) = neighbors(index).filter(|&neighbor| filled[neighbor]).fold(
-                    ([0u32; 3], 0u32),
-                    |(mut sum, count), neighbor| {
-                        let pixel = image.as_raw()[neighbor * 4..neighbor * 4 + 3].iter();
-                        sum.iter_mut()
-                            .zip(pixel)
-                            .for_each(|(acc, &v)| *acc += u32::from(v));
+                let (sum, count) = neighbors(index)
+                    .filter(|&neighbor| states[neighbor] == BleedState::Filled)
+                    .fold(([0u32; 3], 0u32), |(mut sum, count), neighbor| {
+                        for (total, &value) in sum.iter_mut().zip(&raw[neighbor * 4..]) {
+                            *total += u32::from(value);
+                        }
                         (sum, count + 1)
-                    },
-                );
-                sum.map(|channel| ((channel + count / 2) / count) as u8)
+                    });
+                sum.map(|total| ((total + count / 2) / count) as u8)
             })
             .collect();
         let raw: &mut [u8] = image;
-        frontier.iter().zip(&colors).for_each(|(&index, color)| {
+        for (&index, color) in frontier.iter().zip(&colors) {
             raw[index * 4..index * 4 + 3].copy_from_slice(color);
-            filled[index] = true;
-        });
+            states[index] = BleedState::Filled;
+        }
         let mut next = Vec::with_capacity(frontier.len() + 8);
-        frontier.iter().for_each(|&index| {
-            neighbors(index).for_each(|neighbor| {
-                if !queued[neighbor] {
-                    queued[neighbor] = true;
+        for &index in &frontier {
+            for neighbor in neighbors(index) {
+                if states[neighbor] == BleedState::Empty {
+                    states[neighbor] = BleedState::Queued;
                     next.push(neighbor);
                 }
-            });
-        });
+            }
+        }
         frontier = next;
     }
 }
 
-pub fn resized<P>(
+pub(crate) fn resized<P>(
     image: &ImageBuffer<P, Vec<P::Subpixel>>,
     target: Dimensions,
     filter: FilterType,
@@ -238,7 +271,21 @@ where
     )
 }
 
-pub fn resized_to_fill<P>(
+pub(crate) fn resized_color_channels(
+    image: &RgbaImage,
+    target: Dimensions,
+    filter: FilterType,
+) -> Result<RgbaImage, PipelineError> {
+    resample(
+        image,
+        target,
+        &ResizeOptions::new()
+            .resize_alg(ResizeAlg::Convolution(filter))
+            .use_alpha(false),
+    )
+}
+
+pub(crate) fn resized_to_fill<P>(
     image: &ImageBuffer<P, Vec<P::Subpixel>>,
     target: Dimensions,
 ) -> Result<ImageBuffer<P, Vec<P::Subpixel>>, PipelineError>
@@ -262,54 +309,44 @@ where
     P: Pixel,
     ImageBuffer<P, Vec<P::Subpixel>>: IntoImageView + IntoImageViewMut,
 {
-    if Dimensions::of(image).is_empty() || target.is_empty() {
-        return Err(PipelineError::EmptyImage);
-    }
-    if Dimensions::of(image) == target
-        && matches!(options.cropping, fast_image_resize::SrcCropping::None)
-    {
-        return Ok(image.clone());
-    }
+    let target = within_pixel_budget(target)?;
     let mut output = ImageBuffer::new(target.width, target.height);
     Resizer::new().resize(image, &mut output, options)?;
     Ok(output)
 }
 
-pub fn resized_f32_plane(
+pub(crate) fn resized_f32_plane(
     plane: &[f32],
     source: Dimensions,
     target: Dimensions,
 ) -> Result<Vec<f32>, PipelineError> {
-    let bytes: Vec<u8> = plane.iter().flat_map(|value| value.to_ne_bytes()).collect();
     let view = ImageRef::new(
         source.width,
         source.height,
-        &bytes,
-        fast_image_resize::PixelType::F32,
+        bytemuck::cast_slice(plane),
+        PixelType::F32,
     )
-    .expect("disparity plane matches its dimensions");
-    let mut output = fast_image_resize::images::Image::new(
+    .expect("plane matches its dimensions");
+    let mut values = vec![0.0f32; within_pixel_budget(target)?.pixel_count()];
+    let mut output = Image::from_slice_u8(
         target.width,
         target.height,
-        fast_image_resize::PixelType::F32,
-    );
+        bytemuck::cast_slice_mut(&mut values),
+        PixelType::F32,
+    )
+    .expect("buffer matches target dimensions");
     Resizer::new().resize(
         &view,
         &mut output,
         &ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::CatmullRom)),
     )?;
-    Ok(output
-        .buffer()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|bytes| f32::from_ne_bytes(*bytes))
-        .collect())
+    Ok(values)
 }
 
 #[cfg(test)]
 mod tests {
     use image::Rgba;
+    use tempfile::TempDir;
 
     use super::*;
 
@@ -348,14 +385,27 @@ mod tests {
     }
 
     #[test]
-    fn split_and_join_roundtrip() {
-        let mut original = RgbaImage::new(2, 2);
-        original.put_pixel(0, 0, Rgba([10, 20, 30, 255]));
-        original.put_pixel(1, 1, Rgba([100, 110, 120, 64]));
+    fn alpha_plane_roundtrips_through_replace_alpha() {
+        let mut image = RgbaImage::from_pixel(2, 2, Rgba([10, 20, 30, 255]));
+        image.put_pixel(1, 1, Rgba([10, 20, 30, 64]));
+        let alpha = alpha_plane(&image);
+        let mut target = RgbaImage::from_pixel(2, 2, Rgba([10, 20, 30, 0]));
 
-        let (rgb, alpha) = split_alpha(&original);
+        replace_alpha(&mut target, &alpha);
 
-        assert_eq!(with_alpha(&rgb, &alpha), original);
+        assert_eq!(target, image);
+        assert_eq!(alpha.as_raw(), &vec![255, 255, 255, 64]);
+    }
+
+    #[test]
+    fn multiply_alpha_combines_coverage() {
+        let mut image =
+            RgbaImage::from_raw(3, 1, vec![0, 0, 0, 255, 0, 0, 0, 128, 0, 0, 0, 0]).expect("valid");
+        let coverage = GrayImage::from_raw(3, 1, vec![128, 255, 255]).expect("valid");
+
+        multiply_alpha(&mut image, &coverage);
+
+        assert_eq!(alpha_plane(&image).as_raw(), &vec![128, 128, 0]);
     }
 
     #[test]
@@ -426,6 +476,17 @@ mod tests {
     }
 
     #[test]
+    fn resized_color_channels_ignores_alpha_weighting() {
+        let mut image = RgbaImage::from_pixel(2, 1, Rgba([200, 0, 0, 255]));
+        image.put_pixel(1, 0, Rgba([100, 0, 0, 0]));
+
+        let output =
+            resized_color_channels(&image, Dimensions::new(1, 1), FilterType::Box).expect("resize");
+
+        assert_eq!(output.get_pixel(0, 0), &Rgba([150, 0, 0, 128]));
+    }
+
+    #[test]
     fn resized_to_fill_crops_to_target_aspect() {
         let image = RgbaImage::from_pixel(20, 10, Rgba([5, 5, 5, 255]));
 
@@ -435,12 +496,16 @@ mod tests {
     }
 
     #[test]
-    fn resized_rejects_empty_target() {
+    fn resizing_beyond_pixel_budget_is_rejected() {
         let image = GrayImage::new(3, 3);
 
         assert!(matches!(
-            resized(&image, Dimensions::new(0, 3), FilterType::Bilinear),
-            Err(PipelineError::EmptyImage)
+            resized(
+                &image,
+                Dimensions::new(1 << 15, 1 << 15),
+                FilterType::Bilinear
+            ),
+            Err(PipelineError::ImageTooLarge { .. })
         ));
     }
 
@@ -456,9 +521,44 @@ mod tests {
     }
 
     #[test]
-    fn encode_png_produces_png_signature() {
-        let encoded = encode_png(&RgbaImage::new(2, 2)).expect("encode");
+    fn encode_jpeg_produces_jpeg_signature() {
+        let encoded = encode_jpeg(&RgbImage::new(2, 2), 90).expect("encode");
 
-        assert_eq!(&encoded[..4], &[0x89, b'P', b'N', b'G']);
+        assert_eq!(&encoded[..2], &[0xFF, 0xD8]);
+    }
+
+    #[test]
+    fn load_rgba_rejects_missing_files_and_detects_format_by_content() {
+        let dir = TempDir::new().expect("temp dir");
+        let disguised = dir.path().join("image.bin");
+        RgbaImage::from_pixel(3, 2, Rgba([1, 2, 3, 255]))
+            .save_with_format(&disguised, ImageFormat::Png)
+            .expect("fixture written");
+
+        let loaded = load_rgba(&disguised).expect("content sniffing finds png");
+
+        assert_eq!(loaded.dimensions(), (3, 2));
+        assert!(matches!(
+            load_rgba(&dir.path().join("missing.png")),
+            Err(PipelineError::Io { .. })
+        ));
+    }
+
+    #[test]
+    fn save_rgba_writes_webp_with_alpha_and_flattens_jpeg() {
+        let dir = TempDir::new().expect("temp dir");
+        let image = RgbaImage::from_pixel(4, 4, Rgba([10, 200, 30, 0]));
+        let webp = dir.path().join("out.webp");
+        let jpeg = dir.path().join("out.jpg");
+
+        save_rgba(&image, &webp).expect("webp");
+        save_rgba(&image, &jpeg).expect("jpeg");
+
+        let decoded_webp = image::open(&webp).expect("decode webp").into_rgba8();
+        assert_eq!(decoded_webp.get_pixel(0, 0)[3], 0);
+        assert_eq!(
+            image::open(&jpeg).expect("decode jpeg").color(),
+            image::ColorType::Rgb8
+        );
     }
 }

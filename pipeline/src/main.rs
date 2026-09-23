@@ -1,10 +1,12 @@
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use clap::{ArgGroup, Args, Parser, Subcommand};
-use cropdeck_pipeline::assets::ALL_ASSETS;
+use cropdeck_pipeline::assets::{ALL_ASSETS, ModelAsset};
 use cropdeck_pipeline::fetch::fetch_asset;
 use cropdeck_pipeline::http::http_agent;
 use cropdeck_pipeline::inference::OnnxModelProvider;
@@ -104,18 +106,27 @@ fn run(args: &RunArgs) -> Result<()> {
 }
 
 fn resolve_jobs(args: &RunArgs) -> Result<Vec<(PathBuf, PathBuf)>> {
-    match (&args.output, &args.output_dir) {
+    let jobs: Vec<(PathBuf, PathBuf)> = match (&args.output, &args.output_dir) {
         (Some(output), None) => match args.inputs.as_slice() {
-            [input] => Ok(vec![(input.clone(), output.clone())]),
+            [input] => vec![(input.clone(), output.clone())],
             _ => bail!("--output accepts exactly one input; use --output-dir for several"),
         },
         (None, Some(directory)) => args
             .inputs
             .iter()
             .map(|input| Ok((input.clone(), output_in(directory, input)?)))
-            .collect(),
+            .collect::<Result<_>>()?,
         _ => bail!("specify exactly one of --output or --output-dir"),
+    };
+    let mut destinations = HashSet::with_capacity(jobs.len());
+    if let Some((input, output)) = jobs.iter().find(|(_, output)| !destinations.insert(output)) {
+        bail!(
+            "{} would write {}, which another input already targets",
+            input.display(),
+            output.display()
+        );
     }
+    Ok(jobs)
 }
 
 fn output_in(directory: &Path, input: &Path) -> Result<PathBuf> {
@@ -126,12 +137,12 @@ fn output_in(directory: &Path, input: &Path) -> Result<PathBuf> {
 }
 
 fn fetch(args: &FetchArgs) -> Result<()> {
-    let assets = match &args.pipeline {
-        Some(path) => PipelineSpec::from_path(path)?.required_assets(),
-        None => ALL_ASSETS.to_vec(),
+    let assets: Cow<'_, [&ModelAsset]> = match &args.pipeline {
+        Some(path) => Cow::Owned(PipelineSpec::from_path(path)?.required_assets()),
+        None => Cow::Borrowed(ALL_ASSETS),
     };
     let agent = http_agent();
-    for asset in assets {
+    for &asset in assets.iter() {
         let outcome = fetch_asset(&agent, &args.models.path, asset)
             .with_context(|| format!("failed to fetch model {}", asset.name))?;
         tracing::info!(model = asset.name, ?outcome, "model ready");
@@ -173,6 +184,14 @@ mod tests {
 
         assert_eq!(jobs[0].1, PathBuf::from("out/page.001.png"));
         assert_eq!(jobs[1].1, PathBuf::from("out/b.png"));
+    }
+
+    #[test]
+    fn inputs_sharing_a_stem_are_rejected() {
+        let result = resolve_jobs(&run_args(None, Some("out"), &["a/page.png", "b/page.jpg"]));
+
+        let message = result.expect_err("duplicate destination").to_string();
+        assert!(message.contains("out/page.png"), "{message}");
     }
 
     #[test]

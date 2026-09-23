@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
@@ -27,7 +28,7 @@ pub enum PipelineError {
     Io {
         path: PathBuf,
         #[source]
-        source: std::io::Error,
+        source: io::Error,
     },
 
     #[error("pipeline description {path} is invalid")]
@@ -52,8 +53,14 @@ pub enum PipelineError {
     #[error("image has no visible pixels to trim to")]
     FullyTransparent,
 
-    #[error("image has zero width or height")]
-    EmptyImage,
+    #[error("image {0} has zero width or height")]
+    EmptyImage(PathBuf),
+
+    #[error("image of {dimensions:?} exceeds the limit of {limit} pixels")]
+    ImageTooLarge {
+        dimensions: Dimensions,
+        limit: usize,
+    },
 
     #[error("model file {path} is missing; run `cropdeck-pipeline fetch` to download it")]
     ModelMissing { path: PathBuf },
@@ -64,6 +71,9 @@ pub enum PipelineError {
         expected: &'static str,
         actual: Vec<usize>,
     },
+
+    #[error("tensor shape {shape:?} does not describe {elements} elements")]
+    InvalidTensor { shape: Vec<i64>, elements: usize },
 
     #[error("onnx runtime failure")]
     Onnx(#[from] ort::Error),
@@ -105,10 +115,22 @@ pub enum PipelineError {
     #[error("output {0} collides with the input or another output of the same job")]
     OutputCollision(PathBuf),
 
+    #[error("output {0} needs a file name ending in .png, .jpg, .jpeg, or .webp")]
+    UnsupportedOutput(PathBuf),
+
     #[error("download of {url} failed")]
     Download {
         url: &'static str,
         #[source]
-        source: std::io::Error,
+        source: io::Error,
     },
+}
+
+impl PipelineError {
+    pub(crate) fn io_at(path: &Path) -> impl FnOnce(io::Error) -> Self + '_ {
+        move |source| Self::Io {
+            path: path.to_path_buf(),
+            source,
+        }
+    }
 }

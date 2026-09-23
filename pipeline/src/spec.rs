@@ -39,7 +39,7 @@ impl TryFrom<u32> for SpecVersion {
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "task", rename_all = "snake_case")]
-pub enum Step {
+pub(crate) enum Step {
     Crop(BoundingBox),
     RemoveBackground(RemoveBackgroundStep),
     Trim(TrimStep),
@@ -51,8 +51,7 @@ pub enum Step {
 }
 
 impl Step {
-    #[must_use]
-    pub const fn name(&self) -> &'static str {
+    pub(crate) const fn name(&self) -> &'static str {
         match self {
             Self::Crop(_) => "crop",
             Self::RemoveBackground(_) => "remove_background",
@@ -65,8 +64,7 @@ impl Step {
         }
     }
 
-    #[must_use]
-    pub const fn model_asset(&self) -> Option<&'static ModelAsset> {
+    pub(crate) const fn model_asset(&self) -> Option<&'static ModelAsset> {
         match self {
             Self::RemoveBackground(step) => Some(step.model().asset()),
             Self::Upscale(step) => Some(step.model().asset()),
@@ -81,28 +79,25 @@ impl Step {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TrimStep {
-    #[serde(default)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct TrimStep {
     margin: u32,
 }
 
 impl TrimStep {
-    #[must_use]
-    pub const fn margin(self) -> u32 {
+    pub(crate) const fn margin(self) -> u32 {
         self.margin
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SaveStep {
+pub(crate) struct SaveStep {
     suffix: String,
 }
 
 impl SaveStep {
-    #[must_use]
-    pub fn suffix(&self) -> &str {
+    pub(crate) fn suffix(&self) -> &str {
         &self.suffix
     }
 }
@@ -113,32 +108,25 @@ impl PipelineSpec {
     }
 
     pub fn from_path(path: &Path) -> Result<Self, PipelineError> {
-        let text = std::fs::read_to_string(path).map_err(|source| PipelineError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let text = std::fs::read_to_string(path).map_err(PipelineError::io_at(path))?;
         Self::from_json(&text).map_err(|source| PipelineError::InvalidSpec {
             path: path.to_path_buf(),
             source,
         })
     }
 
-    #[must_use]
-    pub fn steps(&self) -> &[Step] {
+    pub(crate) fn steps(&self) -> &[Step] {
         &self.steps
     }
 
     #[must_use]
     pub fn required_assets(&self) -> Vec<&'static ModelAsset> {
         let mut assets: Vec<&'static ModelAsset> = Vec::with_capacity(self.steps.len());
-        self.steps
-            .iter()
-            .filter_map(Step::model_asset)
-            .for_each(|asset| {
-                if !assets.contains(&asset) {
-                    assets.push(asset);
-                }
-            });
+        for asset in self.steps.iter().filter_map(Step::model_asset) {
+            if !assets.contains(&asset) {
+                assets.push(asset);
+            }
+        }
         assets
     }
 }
@@ -229,9 +217,9 @@ mod tests {
             include_str!("../examples/transcribe-text.json"),
         ];
 
-        examples.iter().for_each(|example| {
+        for example in examples {
             PipelineSpec::from_json(example).expect("bundled example is valid");
-        });
+        }
     }
 
     #[test]
