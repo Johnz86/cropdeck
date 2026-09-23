@@ -1,0 +1,12 @@
+{
+    "version": 1,
+    "steps": [
+        { "task": "remove_background" },
+        { "task": "trim", "margin": 16 },
+        { "task": "upscale", "model": "realesr_general_x4v3" },
+        { "task": "save", "suffix": "_4x" },
+        { "task": "resize", "mode": "fill", "width": 1024, "height": 1024 },
+        { "task": "estimate_depth" },
+        { "task": "transcribe" }
+    ]
+}

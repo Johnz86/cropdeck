@@ -1,150 +1,83 @@
-# Pipeline Architecture & Integration Specification
+# Pipeline Architecture
 
-## 1. Overview
+## Purpose and boundary
 
-The post-crop enhancement pipeline is designed as an autonomous, modular image processing engine in Rust. It serves as a specialized downstream processing stage executed after CropDeck completes its primary extraction loop.
+CropDeck stays a lightweight native application without neural runtimes. The roadmap item for
+external post processing describes an opt in hook that passes completed exports to an external
+command. `cropdeck-pipeline` is that command. It lives in the `pipeline` workspace member, links
+ONNX Runtime and an HTTP client, and never becomes a dependency of the `cropdeck` binary.
 
-The pipeline accomplishes two core objectives:
-1. **Subject Isolation / Background Removal**: Either interactive (point-prompted selection of a single character or object within a crowded crop) or automatic (salient object detection).
-2. **Low-Resource Super-Resolution**: Upscaling the resulting crop or cutout to high-resolution generation targets using lightweight neural architectures while preserving alpha transparency and preventing edge contamination.
+The contract CropDeck will use is the command line:
 
----
+```shell
+cropdeck-pipeline run --pipeline <pipeline.json> --output <file> <export>
+```
 
-## 2. Product Boundary & Separation of Concerns
+Arguments are passed as separate values, so no shell interpolation is involved. Standard output
+carries one JSON report per finished job, standard error carries logs, and the exit code tells
+whether every job succeeded. The input export is never modified, which keeps the crop receipt
+intact when post processing fails.
 
-CropDeck's architectural directives explicitly mandate that embedded neural network runtimes remain outside the core application binary:
-- **Core Stability**: CropDeck remains a fast, lightweight native workstation with no C++ runtime baggage or heavy dynamic library dependencies.
-- **Modular Pipeline**: The enhancement pipeline operates either as an independent CLI utility (`cropdeck-pipeline`) or as a loosely coupled workspace crate (`pipeline`).
-- **Post-Processing Contract**: In accordance with the external post-processing roadmap item, CropDeck invokes the pipeline asynchronously upon export completion.
+## Components
 
----
+| Module | Responsibility |
+| --- | --- |
+| `spec` | Deserializes and validates the versioned pipeline document into typed steps |
+| `runner` | Executes steps in order, owns the working image, and assigns collision free output paths |
+| `tasks::background` | Segmentation model profiles, mask prediction, point selection |
+| `tasks::upscale` | Super-resolution model registry and tiled inference |
+| `tasks::resize` | Fit, fill, and stretch resampling |
+| `tasks::depth` | Depth model registry, patch aligned input sizing, 16-bit quantization |
+| `tasks::transcribe` | Builds vision chat requests from the working image |
+| `inference` | Tensor type, NCHW packing, the `InferenceSession` and `ModelProvider` traits, and the cached ONNX Runtime provider |
+| `llm` | OpenAI compatible chat completion types and the `ChatClient` trait with its HTTP implementation |
+| `assets` | Registry of model files with download URLs, sizes, and SHA-256 checksums |
+| `fetch` | Streaming, checksum verified model downloads |
+| `imaging` | Loading, saving, alpha handling, trimming, color bleed, and SIMD resampling |
+| `mask` | Mask activation, connected component selection, alpha combination |
+| `tiling` | Tile grid with overlap |
 
-## 3. System Workflow & Data Flow
+## Execution flow
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    actor User
-    participant UI as CropDeck Workspace
-    participant Export as Export Worker
-    participant Pipe as Pipeline Engine
-    participant FS as Local Filesystem
-
-    User->>UI: Position CropRect & Click Object Point
-    User->>UI: Press Capture (Space / Enter)
-    UI->>Export: Submit Raw Export Task
-    Export->>FS: Write Baseline Crop (PNG)
-    Export->>Pipe: Dispatch Post-Processing Task (JSON / CLI)
-    Note over Pipe: Execute Segmentation & Upscaling
-    Pipe->>FS: Write Enhanced Output (capture_enhanced.png)
-    Pipe->>UI: Signal Completion & Metrics
-    UI->>User: Update Footer Status
+flowchart LR
+    Spec["pipeline.json"] --> Runner
+    Input["export image"] --> Runner
+    Runner -->|"image steps"| Working["working RGBA image"]
+    Working --> Runner
+    Runner -->|"estimate_depth"| Depth["stem_depth.png"]
+    Runner -->|"transcribe"| Text["stem.txt"]
+    Runner -->|"save"| Snapshot["stem_suffix.png"]
+    Runner -->|"end of steps"| Final["output image"]
+    Runner --> Report["JSON report on stdout"]
 ```
 
-### 3.1 Interaction Capture
+The runner holds a single working image. Image steps (`crop`, `remove_background`, `trim`,
+`upscale`, `resize`) consume it and return a new one. Analysis steps (`estimate_depth`,
+`transcribe`) and `save` read it and write side outputs without changing it. Because every step
+reads the same working image, the order in the pipeline document is the order of effect. For
+example, a `transcribe` step before `upscale` captions the original crop, while one after
+`remove_background` captions the cutout.
 
-When the user activates "Isolate Object" mode in the CropDeck interface:
-1. The user positions the crop rectangle over the desired portion of the tall sequential image.
-2. Clicking inside the active crop records the pointer position relative to the crop's top-left corner:
-   - `crop_x = pointer_x - crop_rect.x`
-   - `crop_y = pointer_y - crop_rect.y`
-3. If no point is clicked, the pipeline defaults to automatic salient object detection or bypasses background removal based on configuration.
+## Model sessions
 
-### 3.2 Asynchronous Handoff
+`OnnxModelProvider` loads a model the first time a step needs it and keeps the session for the
+rest of the process, so a batch of inputs pays the loading cost once and all upscale tiles share
+one session. Tasks only see the `ModelProvider` and `InferenceSession` traits, which is what lets
+the unit tests replace the models with deterministic fakes.
 
-Upon capture, CropDeck writes the authoritative baseline export. It then passes an enhancement specification either via a typed command line invocation or IPC:
+## Recommended ordering
 
-```json
-{
-  "version": 1,
-  "source_image": "/path/to/exports/page_004_001.png",
-  "destination_image": "/path/to/exports/page_004_001_enhanced.png",
-  "isolation": {
-    "mode": "point_prompt",
-    "point": { "x": 312, "y": 480 }
-  },
-  "upscale": {
-    "model": "srvggnet_compact_anime_x4",
-    "target_dimensions": [1536, 2048],
-    "tile_size": 512,
-    "tile_padding": 32
-  },
-  "tight_bounding_box": false
-}
-```
+1. Crop and remove the background before upscaling. Segmentation runs at a fixed model resolution
+   anyway, and upscaling a trimmed cutout processes far fewer pixels.
+2. Upscale before resizing to a target tier. The network reconstructs detail at 4x, and Lanczos
+   downscaling to the tier keeps that sharpness without aliasing.
+3. Run `estimate_depth` and `transcribe` after the final geometric step so that their outputs
+   align with and describe the final image.
 
----
+## Failure behavior
 
-## 4. Execution Pipeline Sequence
-
-The pipeline executes stages in strict dependency order:
-
-```
-[Input Crop]
-      │
-      ▼
-┌───────────────────────────────────────────────┐
-│ Stage 1: Subject Isolation                    │
-│ - Point prompt: MobileSAM Mask Decoder        │
-│ - Automatic: BiRefNet-lite Salient SOD        │
-│ - Output: Alpha Matte (0.0 - 1.0)             │
-└───────────────────────────────────────────────┘
-      │
-      ▼
-┌───────────────────────────────────────────────┐
-│ Stage 2: Canvas Geometry & Trimming           │
-│ - If tight bounding box requested:            │
-│   Compute non-zero alpha bounding box         │
-│   Crop RGB and Alpha to bounds                │
-│ - Else: Maintain original aspect ratio        │
-└───────────────────────────────────────────────┘
-      │
-      ▼
-┌───────────────────────────────────────────────┐
-│ Stage 3: Alpha Dilation (Fringe Prevention)   │
-│ - Dilate RGB colors from opaque boundary      │
-│   into fully transparent neighboring pixels   │
-│ - Result: Neutralizes dark/white halos        │
-└───────────────────────────────────────────────┘
-      │
-      ▼
-┌───────────────────────────────────────────────┐
-│ Stage 4: Tiled Neural Super-Resolution        │
-│ - Tile RGB into 512x512 chunks + 32px padding │
-│ - Run SRVGGNetCompact 4x inference            │
-│ - Blend overlapping seams (cosine window)     │
-│ - Upscale Alpha channel (Lanczos3 / Guided)   │
-└───────────────────────────────────────────────┘
-      │
-      ▼
-┌───────────────────────────────────────────────┐
-│ Stage 5: Target Resampling & Final Assembly   │
-│ - Recombine upscaled RGB and Alpha            │
-│ - Lanczos3 resample to exact target tier      │
-│ - Encode to PNG or Lossless WebP              │
-└───────────────────────────────────────────────┘
-      │
-      ▼
-[Enhanced Output]
-```
-
-### 4.1 Rationale for Order of Operations
-
-1. **Segmentation Precedes Upscaling**:
-   - An un-upscaled crop of 512x512 contains 262,144 pixels. A 4x upscaled version contains 4,194,304 pixels (16x more data).
-   - Running segmentation first executes 16 times faster and consumes 16 times less memory.
-   - Secondary objects and background clutter are discarded before allocating compute for upscaling.
-2. **Alpha Dilation Precedes Neural Super-Resolution**:
-   - Neural convolutional filters operate locally across pixel neighborhoods. If transparent pixels contain zeroed black bytes `(0, 0, 0, 0)`, the filter averages visible boundary pixels with black, causing dark halos.
-   - Pre-dilating visible edge colors into the zero-alpha zone ensures boundary convolutions sample matching color values.
-3. **Lanczos Downscaling Succeeds Neural Upscaling**:
-   - The neural model performs a fixed 4x enlargement, reconstructing crisp geometric edges and textures.
-   - Downscaling the resulting 4x asset to the user's selected resolution tier (e.g. 1024x1536) retains super-resolved sharpness without aliasing.
-
----
-
-## 5. Error Recovery & Isolation
-
-- **Non-Destructive Guarantee**: The original crop receipt produced by CropDeck is never modified or deleted. Failures in the enhancement pipeline log detailed diagnostic errors but do not invalidate the base export.
-- **Out of Memory Protection**: Tiled inference strictly bounds working memory. The maximum buffer size allocated at any point is proportional to `tile_size * scale_factor`, not source image dimensions.
-- **Graceful Fallback**: If hardware acceleration (DirectML / CUDA) fails during session initialization, the pipeline falls back to multi-threaded CPU inference.
+A failing step aborts its job with a typed error that names the cause, such as a missing model
+file with a hint to run `fetch`, an unexpected tensor shape, a crop outside the image, a point
+without foreground nearby, an HTTP status from the LLM server, or an empty completion. Outputs
+written by earlier steps of that job remain on disk, while the final image is not written. Other inputs of the same invocation continue.

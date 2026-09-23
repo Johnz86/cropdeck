@@ -222,6 +222,19 @@ mod tests {
     }
 
     #[test]
+    fn bundled_examples_parse() {
+        let examples = [
+            include_str!("../examples/isolate-and-upscale.json"),
+            include_str!("../examples/dataset-sample.json"),
+            include_str!("../examples/transcribe-text.json"),
+        ];
+
+        examples.iter().for_each(|example| {
+            PipelineSpec::from_json(example).expect("bundled example is valid");
+        });
+    }
+
+    #[test]
     fn empty_pipeline_is_valid() {
         let spec = PipelineSpec::from_json(r#"{"version":1,"steps":[]}"#).expect("valid");
 

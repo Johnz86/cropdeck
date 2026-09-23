@@ -1,0 +1,9 @@
+{
+    "version": 1,
+    "steps": [
+        { "task": "remove_background", "model": "birefnet_lite", "point": { "x": 320, "y": 450 } },
+        { "task": "trim", "margin": 8 },
+        { "task": "upscale", "model": "realesr_animevideov3_x4" },
+        { "task": "resize", "mode": "fit", "width": 2048, "height": 2048 }
+    ]
+}

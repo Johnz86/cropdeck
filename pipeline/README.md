@@ -1,143 +1,119 @@
-# CropDeck Post-Crop Enhancement Pipeline
+# CropDeck Post-Processing Pipeline
 
-A high-performance, low-resource image enhancement engine in Rust designed for sequential art, webnovels, storyboards, comics, and concept sheets.
+`cropdeck-pipeline` is a standalone command line tool that post-processes images exported by
+CropDeck. A pipeline is a JSON document that lists tasks in the order they run. Every task reads
+the current working image, and image tasks replace it, while analysis tasks write side outputs
+next to the final image. Tasks can appear in any order and more than once.
 
-The pipeline provides two core downstream capabilities triggered after crop extraction:
-1. **Interactive Object Picking & Background Removal**: Point-prompted segmentation (MobileSAM) to isolate an individual character or object while eliminating background clutter and secondary scene elements, or automatic salient object detection (BiRefNet-lite / Silueta).
-2. **Low-Resource Super-Resolution**: High-fidelity 4x neural upscaling (SRVGGNetCompact / SPAN) with tiled memory bounds (<150 MB peak RAM) and RGBA alpha dilation to prevent dark halo fringing around transparent cutouts.
+| Task | Effect | Output |
+| --- | --- | --- |
+| `crop` | Cuts a rectangle out of the working image | replaces the image |
+| `remove_background` | Neural foreground segmentation, optionally keeping only the object under a point | replaces the image with an RGBA cutout |
+| `trim` | Crops to the visible pixels with an optional margin | replaces the image |
+| `upscale` | Tiled 4x neural super-resolution that preserves transparency | replaces the image |
+| `resize` | High quality Lanczos downscaling in `fit`, `fill`, or `stretch` mode | replaces the image |
+| `estimate_depth` | Monocular depth estimation | `<stem>_depth.png`, 16-bit grayscale |
+| `transcribe` | Captioning or text transcription through an OpenAI compatible vision LLM | `<stem>.txt` |
+| `save` | Writes a snapshot of the working image | `<stem><suffix>.<ext>` |
 
----
+The final working image is always written to the requested output path. JPEG outputs are
+flattened onto white because JPEG cannot store transparency.
 
-## Documentation Index
+## Quick start
 
-The pipeline is documented across dedicated technical specifications:
-
-1. [Architecture & System Design](docs/architecture.md)
-   - Component decomposition, execution flow, CropDeck product boundary alignment, and order-of-operations rationale.
-2. [Neural Model Registry](docs/models.md)
-   - Detailed specifications for SRVGGNetCompact, SPAN, MobileSAM, BiRefNet-lite, input/output tensors, latencies, and licenses.
-3. [Algorithmic & Mathematical Specifications](docs/algorithms.md)
-   - Exact mathematical models for alpha dilation, tiled inference with cosine seam blending, point prompt coordinate transformations, and alpha mask refinement.
-4. [Inference Engines & Setup Guide](docs/engine_guide.md)
-   - Comparison of Rust ML engines (`ort`, `tract`, `candle`, `burn`), DirectML/CUDA execution provider setup, and dynamic library linking.
-
----
-
-## Architecture at a Glance
-
-```mermaid
-flowchart LR
-    A["Raw Crop\n(CropDeck Export)"] --> B{"Object Point\nClicked?"}
-    B -- "Yes (Point Prompt)" --> C["MobileSAM Decoder\n(Isolate Selected Object)"]
-    B -- "No (Automatic)" --> D["BiRefNet-lite\n(Salient Foreground)"]
-    C --> E["Alpha Mask Refinement"]
-    D --> E
-    E --> F["Alpha Dilation\n(Color Bleed Pre-Pass)"]
-    F --> G["Tiled Neural Upscaling\n(SRVGGNetCompact 4x)"]
-    G --> H["Alpha Channel Scaling\n& Lanczos Resampling"]
-    H --> I["Enhanced Export\n(PNG / WebP)"]
+```shell
+cargo build --release -p cropdeck-pipeline
+cd pipeline
+../target/release/cropdeck-pipeline fetch
+../target/release/cropdeck-pipeline run \
+    --pipeline examples/isolate-and-upscale.json \
+    --output out/prop.png \
+    .test-asset/props.jpg
 ```
 
----
+`fetch` downloads every registered model into `models/` and verifies its SHA-256 checksum. Add
+`--pipeline <file>` to download only the models that pipeline needs. Models already present with
+a matching checksum are skipped. The models directory defaults to `models` and can be changed with
+`--models-dir` or the `CROPDECK_PIPELINE_MODELS` environment variable.
 
-## Directory Structure
+`run` accepts one input with `--output <file>` or several inputs with `--output-dir <dir>`, where
+every output is named after its input stem with a `.png` extension. Each successful job prints one
+JSON line to standard output that lists every file it wrote, which lets CropDeck or scripts pick up
+the results. Logs and progress bars go to standard error. The process exits with a failure code
+when any input fails, but it still processes the remaining inputs.
 
-```
-pipeline/
-├── Cargo.toml                  # Standalone crate configuration
-├── README.md                   # Project overview and index
-├── docs/                       # Comprehensive technical specifications
-│   ├── architecture.md         # Architecture, integration & sequence
-│   ├── models.md               # Model registry, tensors & benchmarks
-│   ├── algorithms.md           # Alpha dilation & tiling math
-│   └── engine_guide.md         # Rust inference engines & setup
-├── models/                     # Local model weight asset repository
-│   ├── upscalers/              # SRVGGNetCompact & SPAN ONNX models
-│   └── segmenters/             # MobileSAM & BiRefNet ONNX models
-├── src/                        # Safe Rust implementation
-│   ├── lib.rs                  # Library entry point & pipeline API
-│   ├── main.rs                 # Standalone CLI binary
-│   ├── config.rs               # Typed configuration models
-│   ├── error.rs                # Strongly typed error handling (thiserror)
-│   ├── geometry.rs             # 2D coordinates & bounding box math
-│   ├── alpha.rs                # Optimized safe Rust alpha dilation
-│   ├── tiling.rs               # Seam-blended tiling engine
-│   ├── postprocess.rs          # Mask smoothing & target tier fitting
-│   └── models/                 # Model abstractions & ONNX runners
-│       ├── mod.rs              # Engine traits
-│       ├── upscaler.rs         # Neural upscaler runner
-│       └── segmenter.rs        # Neural segmenter runner
-└── tests/                      # Algorithmic & integration tests
-    └── integration_test.rs     # Tiling, alpha dilation & pipeline tests
+```json
+{"input":"exports/page_004_001.png","outputs":["out/page_004_001_depth.png","out/page_004_001.txt","out/page_004_001.png"],"elapsed_ms":5423}
 ```
 
----
-
-## Usage Guide
-
-### CLI Invocation
-
-The standalone binary can be executed directly from terminal or invoked by CropDeck's post-processing hook:
-
-```bash
-# Interactive object picking: point prompt at (320, 450) and upscale to 1024x1536
-cropdeck-pipeline \
-  --input exports/crop_001.png \
-  --output exports/crop_001_isolated.png \
-  --point-x 320 \
-  --point-y 450 \
-  --model anime-compact-4x \
-  --target-width 1024 \
-  --target-height 1536
-
-# Automatic background removal and 4x upscaling
-cropdeck-pipeline \
-  --input exports/crop_002.png \
-  --output exports/crop_002_isolated.png \
-  --auto-isolate \
-  --model anime-compact-4x
-
-# Pure upscaling (preserve existing background)
-cropdeck-pipeline \
-  --input exports/crop_003.png \
-  --output exports/crop_003_4x.png \
-  --model anime-compact-4x
-```
-
-### JSON IPC Invocation
-
-CropDeck passes jobs asynchronously via JSON:
-
-```bash
-cropdeck-pipeline --batch-manifest task.json
-```
-
-Where `task.json` contains:
+## Pipeline format
 
 ```json
 {
-  "version": 1,
-  "source_image": "exports/panel_005.png",
-  "destination_image": "exports/panel_005_isolated.png",
-  "isolation": {
-    "mode": "point_prompt",
-    "point": { "x": 412, "y": 290 }
-  },
-  "upscale": {
-    "model": "srvggnet_compact_anime_x4",
-    "target_dimensions": [1536, 2048],
-    "tile_size": 512,
-    "tile_padding": 32
-  },
-  "tight_bounding_box": false
+    "version": 1,
+    "steps": [
+        { "task": "remove_background", "model": "birefnet_lite", "point": { "x": 320, "y": 450 } },
+        { "task": "trim", "margin": 8 },
+        { "task": "upscale", "model": "realesr_animevideov3_x4", "tile_size": 512, "tile_overlap": 24 },
+        { "task": "save", "suffix": "_4x" },
+        { "task": "resize", "mode": "fit", "width": 2048, "height": 2048 },
+        { "task": "estimate_depth", "resolution": 518, "output_suffix": "_depth" },
+        { "task": "transcribe", "prompt": "Describe the object.", "output_suffix": "" }
+    ]
 }
 ```
 
----
+Unknown tasks, unknown fields, and unsupported versions are rejected before any image is opened.
+Every field except `task` has a default.
 
-## Core Principles
+| Task | Fields and defaults |
+| --- | --- |
+| `crop` | `x`, `y`, `width`, `height`, all required |
+| `remove_background` | `model`: `birefnet_lite` (default), `isnet_general`, `isnet_anime`, `u2netp`; `point`: optional `{ "x", "y" }` in working image pixels |
+| `trim` | `margin`: `0` |
+| `upscale` | `model`: `realesr_animevideov3_x4` (default) or `realesr_general_x4v3`; `tile_size`: `512`; `tile_overlap`: `24` |
+| `resize` | `mode`: `fit` with `width` and/or `height` and `allow_enlarge` (`false`); `fill` or `stretch` with both `width` and `height` |
+| `estimate_depth` | `model`: `depth_anything_v2_small`; `resolution`: `518`; `output_suffix`: `_depth` |
+| `transcribe` | `endpoint`: `http://localhost:8000/v1`; `model`: `google/gemma-4-26b-a4b-qat`; `prompt`: a dataset caption prompt; `system_prompt`: none; `max_tokens`: `1024`; `temperature`: `0.2`; `reasoning_effort`: `none`; `max_image_edge`: `1024`; `timeout_seconds`: `300`; `output_suffix`: empty |
+| `save` | `suffix`, required |
 
-- **Zero Core Bloat**: CropDeck's core binary retains its fast, pure Rust GUI architecture without being encumbered by C++ deep learning runtimes.
-- **Constant Memory Footprint**: Seam-blended tiling restricts working memory consumption to <150 MB regardless of source dimensions.
-- **Clean Alpha Boundaries**: Pre-upscale alpha dilation eliminates the black halo fringing common in naive super-resolution on transparent images.
-- **Safe, Idiomatic Rust**: Conforms strictly to Rust best practices, eliminating unsafe code, unwraps in library code, and undocumented panics.
+`fit` keeps the aspect ratio inside the given bounds and never enlarges unless `allow_enlarge` is
+set. `fill` crops the center to the target aspect ratio and produces exactly the requested size.
+`stretch` resizes to exactly the requested size without preserving the aspect ratio.
+
+`reasoning_effort` defaults to `none` because reasoning models such as Gemma 4 otherwise spend the
+whole token budget thinking and return empty content. The pipeline reports that case as an error
+that names the finish reason.
+
+Two outputs of the same job can never share a path, and no output may overwrite the input. The
+pipeline refuses such a job before writing the colliding file.
+
+## Examples
+
+| File | Purpose |
+| --- | --- |
+| [`examples/isolate-and-upscale.json`](examples/isolate-and-upscale.json) | Pick one object by point, trim, upscale, fit to 2048 |
+| [`examples/dataset-sample.json`](examples/dataset-sample.json) | Cut out, keep a 4x master, fill to 1024, add depth and a caption |
+| [`examples/transcribe-text.json`](examples/transcribe-text.json) | Transcribe visible text with the local LLM |
+
+## Testing
+
+`cargo test -p cropdeck-pipeline` runs the unit tests with fake inference sessions and a fake chat
+client, so it needs neither models nor a network. The integration tests in `tests/real_models.rs`
+run the real models against the images in `.test-asset` and are ignored by default:
+
+```shell
+cargo test --release -p cropdeck-pipeline --test real_models -- --ignored --test-threads=1
+```
+
+The transcription test additionally needs LM Studio serving `google/gemma-4-26b-a4b-qat` on port
+8000.
+
+## Documentation
+
+| Document | Content |
+| --- | --- |
+| [Architecture](docs/architecture.md) | Components, data flow, CropDeck integration contract |
+| [Models](docs/models.md) | Registered models, tensor contracts, measured performance, licenses |
+| [Algorithms](docs/algorithms.md) | Mask handling, color bleed, tiling, resampling, depth quantization |
+| [Inference engine](docs/engine_guide.md) | ONNX Runtime setup, threading, hardware acceleration status |

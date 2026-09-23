@@ -70,6 +70,7 @@ default is 1 GiB.
 | [Development guide](docs/development.md) | Architecture, invariants, and agent workflow |
 | [Roadmap](docs/roadmap.md) | Planned work that is not yet implemented |
 | [Implementation decisions](docs/implementation.md) | Dependency choices, design rationale, and performance characteristics |
+| [Post-processing pipeline](pipeline/README.md) | Standalone upscaling, background removal, resizing, depth, and transcription tool |
 
 ## Development
 

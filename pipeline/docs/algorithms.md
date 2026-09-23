@@ -1,117 +1,88 @@
-# Algorithmic & Mathematical Specifications
+# Algorithms
 
-## 1. Overview
+## Mask prediction and alpha combination
 
-This document provides formal specifications for the core algorithmic modules in the pipeline:
-1. **Alpha Dilation (Color Bleed Pre-Pass)**
-2. **Seam-Blended Tiled Inference**
-3. **Point-Prompt Coordinate Transformation**
-4. **Alpha Mask Refinement & Anti-Aliasing**
-5. **Target Tier Resampling & Quantization**
+The RGB channels of the working image are resized to the model resolution with Lanczos3, packed
+into a planar NCHW tensor, and normalized per channel as `(value / 255 - mean) / std`. The single
+mask plane returned by the model is activated according to the model profile:
 
----
+- sigmoid for logit outputs: $p = 1 / (1 + e^{-z})$
+- min-max stretch for probability outputs: $p = (z - z_{min}) / (z_{max} - z_{min})$
 
-## 2. Alpha Dilation (Fringe Prevention)
+The probabilities are quantized to bytes and resized back to the working image with Lanczos3,
+which keeps soft edges soft. The result is multiplied with any existing alpha channel,
+$A = A_{existing} \cdot A_{mask} / 255$, so repeated background removal never makes previously
+transparent pixels visible again. Enclosed background regions are not filled, because they are
+legitimate holes in objects such as handles, rings, and hilts.
 
-### 2.1 The Problem: Convolutional Boundary Bleed
+## Point selection
 
-A standard PNG with transparency stores pixel channels as `(R, G, B, A)`. When an image editing tool exports a cutout, it frequently sets `R = G = B = 0` whenever `A = 0`.
+With a `point`, the task keeps only the connected object under that point:
 
-During neural super-resolution, each output pixel is a weighted sum over an $N \times N$ neighborhood:
+1. If the pixel under the point has mask value below 32, the nearest pixel at or above 32 inside
+   a square of radius $\max(16, \max(W, H) / 32)$ becomes the seed. Without such a pixel the task
+   fails with a "no foreground near point" error.
+2. An 8-connected flood fill from the seed collects every pixel with mask value at least 32.
+   The low threshold keeps the soft edge band attached to the object.
+3. Selected pixels keep their soft mask value and every other pixel becomes transparent.
 
-$$I_{out}(x, y) = \sum_{i,j} W_{ij} \cdot I_{in}(x + i, y + j)$$
+The flood fill visits every pixel at most once, so the selection is linear in the image size.
 
-When the kernel straddles an object boundary, pixels with $A > 0$ are convolved with adjacent black pixels $(0, 0, 0, 0)$. This introduces a persistent dark halo along anti-aliased edges upon alpha recomposition.
+## Color bleed before upscaling
 
-### 2.2 The Solution: Boundary Color Propagation
+Fully transparent pixels usually hold background colors or zeros. A convolutional upscaler mixes
+them into the visible edge, which shows up as a dark or colored halo once the alpha channel is
+applied. Before upscaling an image that has transparency, the pipeline propagates edge colors
+outward:
 
-Before passing RGB channels to the neural network, all pixels with $A(x, y) = 0$ must have their RGB values populated with the color of the nearest boundary pixel with $A > 0$, while preserving their zero-alpha status.
+1. The first frontier is every transparent pixel with at least one visible 8-neighbor.
+2. Each frontier pixel receives the rounded mean color of its already filled neighbors. Its alpha
+   stays zero.
+3. The unvisited neighbors of the frontier form the next frontier. The process stops after 16
+   layers or when the frontier is empty.
 
-The pipeline applies an iterative propagation algorithm:
+Every pixel enters a frontier at most once, which makes the pass linear in the image size.
 
-1. Identify boundary pixels:
-   $$\mathcal{B} = \{ (x, y) \mid A(x, y) = 0 \land \exists (u, v) \in \mathcal{N}_8(x, y) \text{ such that } A(u, v) > 0 \}$$
-2. For each pixel $(x, y) \in \mathcal{B}$, assign its RGB channels as the weighted average of its opaque neighbors:
-   $$\mathbf{C}(x, y) = \frac{\sum_{(u, v) \in \mathcal{N}_8(x,y), A(u,v) > 0} A(u, v) \cdot \mathbf{C}(u, v)}{\sum_{(u, v) \in \mathcal{N}_8(x,y), A(u,v) > 0} A(u, v)}$$
-3. Repeat for $k$ iterations (typically $k = 8$ to $16$), establishing an RGB buffer zone wider than the neural network's effective receptive field.
+## Tiled super-resolution
 
----
+The image is partitioned into core tiles of `tile_size` pixels. Each tile is extended by
+`tile_overlap` pixels on every side, clamped to the image, and the extended tile is upscaled. Only
+the upscaled core is copied into the output canvas. The scale factor is derived from the first
+output tensor and must be an integer that is identical for both axes and every tile.
 
-## 3. Seam-Blended Tiled Inference
+The receptive field of SRVGGNetCompact with 16 body convolutions reaches 18 input pixels, so the
+default overlap of 24 pixels makes tiled output bit-identical to single pass inference. This was
+verified on a 730 x 660 crop, where both results matched in every pixel. The working memory is
+bounded by one extended tile, its 4x output tensor, and the output canvas.
 
-### 3.1 Tile Decomposition & Overlap Geometry
+The alpha channel is resized separately with Lanczos3 to the upscaled dimensions. Opaque images
+skip the bleed pass and the alpha resize entirely.
 
-Given an input image of dimensions $W \times H$, a target tile size $T$ (e.g. 512), and an edge padding margin $P$ (e.g. 32):
+## Resampling
 
-- **Effective Step Size**: $S = T - 2P$.
-- **Number of Horizontal Tiles**: $N_x = \lceil \frac{W}{S} \rceil$.
-- **Number of Vertical Tiles**: $N_y = \lceil \frac{H}{S} \rceil$.
+All resizing uses `fast_image_resize`, which applies SIMD convolution and processes rows in
+parallel. RGBA images are premultiplied by alpha before filtering and divided afterwards, so
+transparent pixels do not bleed color into the visible ones.
 
-For tile $(i, j)$ where $0 \le i < N_x$ and $0 \le j < N_y$:
-- Core window: $[x_{start}, x_{end}] = [i \cdot S, \min(W, (i + 1) \cdot S)]$.
-- Padded window: $[x_1, x_2] = [\max(0, x_{start} - P), \min(W, x_{end} + P)]$.
+| Mode | Target |
+| --- | --- |
+| `fit` | $s = \min(W_t / W, H_t / H)$ over the given bounds, limited to 1 unless `allow_enlarge` |
+| `fill` | Center crop of the source to the target aspect ratio, then exact target size |
+| `stretch` | Exact target size |
 
-### 3.2 Overlap Blending (Cosine Cross-Fade Window)
+## Depth quantization
 
-To eliminate boundary discontinuities between adjacent tiles, overlapping regions are combined using a smooth cross-fade window $w(d) \in [0, 1]$ over distance $D = 2P$:
+Depth Anything V2 needs input sides that are multiples of its 14 pixel patch size. The short side
+is scaled to `resolution` and each side is rounded to the nearest multiple of 14. The model
+returns relative disparity, where larger values are closer. The disparity plane is resized back to
+the working image with Catmull-Rom filtering, normalized by the minimum and maximum over visible
+pixels, and quantized to 16 bits, so near surfaces are bright. Fully transparent pixels are
+written as zero, which gives cutouts a clean silhouette.
 
-$$w(d) = \frac{1}{2} \left( 1 - \cos\left( \frac{\pi \cdot d}{D} \right) \right)$$
+## Transcription request
 
-For a 2D tile, the composite weight at pixel $(u, v)$ relative to the tile center is:
-
-$$W_{tile}(u, v) = w_x(u) \cdot w_y(v)$$
-
-Accumulating into a global output buffer $\mathcal{O}$ and weight map $\mathcal{M}$:
-
-$$\mathcal{O}(x, y) \leftarrow \mathcal{O}(x, y) + W_{tile}(u, v) \cdot I_{upscaled}(u, v)$$
-$$\mathcal{M}(x, y) \leftarrow \mathcal{M}(x, y) + W_{tile}(u, v)$$
-
-Final pixel value:
-
-$$I_{final}(x, y) = \frac{\mathcal{O}(x, y)}{\mathcal{M}(x, y)}$$
-
----
-
-## 4. Point-Prompt Coordinate Transformation (MobileSAM)
-
-MobileSAM requires input images to be transformed to a fixed square resolution of $1024 \times 1024$ preserving the original aspect ratio with zero-padding on the right and bottom edges.
-
-### 4.1 Coordinate Mapping Equations
-
-Given a crop with dimensions $(W_{crop}, H_{crop})$ and click coordinate $(x_{click}, y_{click})$:
-
-1. Determine uniform scaling factor:
-   $$\sigma = \frac{1024}{\max(W_{crop}, H_{crop})}$$
-2. Compute transformed dimensions:
-   $$W_{scaled} = \text{round}(W_{crop} \cdot \sigma), \quad H_{scaled} = \text{round}(H_{crop} \cdot \sigma)$$
-3. Map click coordinates into model input space:
-   $$x_{model} = x_{click} \cdot \sigma, \quad y_{model} = y_{click} \cdot \sigma$$
-4. Pass $[x_{model}, y_{model}]$ to the mask decoder.
-5. Invert the scaling on the resulting probability mask to restore source crop coordinates $(W_{crop}, H_{crop})$.
-
----
-
-## 5. Alpha Mask Refinement & Anti-Aliasing
-
-Raw neural masks produce binary logits $z(x, y)$. Converting logits to a production alpha channel requires refinement:
-
-1. **Sigmoid Normalization**:
-   $$p(x, y) = \frac{1}{1 + e^{-z(x, y)}}$$
-2. **Dynamic Thresholding**:
-   - Background cutoff: $p < \tau_{low} = 0.35 \implies A = 0$
-   - Foreground certainty: $p > \tau_{high} = 0.65 \implies A = 255$
-   - Transition band: $\tau_{low} \le p \le \tau_{high} \implies$ smooth-step interpolation:
-     $$t = \frac{p - \tau_{low}}{\tau_{high} - \tau_{low}}, \quad A = \text{round}(255 \cdot (3t^2 - 2t^3))$$
-3. **Small Island Removal**: Apply morphological opening or connected-component area thresholding to eliminate stray background noise droplets smaller than 64 contiguous pixels.
-
----
-
-## 6. Target Tier Fitting & Resampling
-
-The neural super-resolution model performs fixed 4x enlargement. CropDeck's UI allows users to select authoritative generation tiers (XS through XXL, e.g. longest edge 512, 768, 1024, 1536, 2048, 2560):
-
-1. The 4x super-resolved image has dimensions $(4 \cdot W_{crop}, 4 \cdot H_{crop})$.
-2. If the user requested target dimensions $(W_{target}, H_{target})$:
-   - Compute scale factor $s = \min\left( \frac{W_{target}}{4 \cdot W_{crop}}, \frac{H_{target}}{4 \cdot H_{crop}} \right)$.
-   - Apply high-order **Lanczos3 resampling** on both the RGB and Alpha channels.
-3. If no target dimensions are specified, the full 4x super-resolved asset is preserved.
+The working image is fitted within `max_image_edge` pixels, encoded as PNG, and sent as a base64
+data URL in an OpenAI compatible `chat/completions` request together with the prompt and an
+optional system prompt. The first choice's content is trimmed and written to a text file. An empty
+content, which happens when a reasoning model spends its whole budget thinking, is reported as an
+error with the finish reason.

@@ -1,110 +1,63 @@
-# Neural Model Registry & Specifications
+# Model Registry
 
-## 1. Overview
+All neural models run through ONNX Runtime on the CPU. They are registered in `src/assets.rs`
+with a download URL, a size, and a SHA-256 checksum, and `cropdeck-pipeline fetch` places them
+under the models directory.
 
-This document catalogs the recommended neural network architectures for low-resource super-resolution, interactive object picking, and background removal within the CropDeck pipeline. All models are selected for their high inference throughput, compact parameter footprint, and compatibility with the ONNX runtime.
+| Pipeline name | File | Size | Source | License |
+| --- | --- | --- | --- | --- |
+| `birefnet_lite` | `segmenters/birefnet-lite.onnx` | 224 MB | [onnx-community/BiRefNet_lite-ONNX](https://huggingface.co/onnx-community/BiRefNet_lite-ONNX) | MIT |
+| `isnet_general` | `segmenters/isnet-general-use.onnx` | 179 MB | [rembg release v0.0.0](https://github.com/danielgatis/rembg/releases/tag/v0.0.0) | Apache 2.0 |
+| `isnet_anime` | `segmenters/isnet-anime.onnx` | 176 MB | [rembg release v0.0.0](https://github.com/danielgatis/rembg/releases/tag/v0.0.0) | Apache 2.0 |
+| `u2netp` | `segmenters/u2netp.onnx` | 4.6 MB | [rembg release v0.0.0](https://github.com/danielgatis/rembg/releases/tag/v0.0.0) | Apache 2.0 |
+| `realesr_animevideov3_x4` | `upscalers/realesr-animevideov3-x4.onnx` | 2.5 MB | [skillsafe-ai/realesr-animevideov3](https://huggingface.co/skillsafe-ai/realesr-animevideov3) | BSD-3-Clause |
+| `realesr_general_x4v3` | `upscalers/realesr-general-x4v3.onnx` | 4.9 MB | [CoderViking/realesr-general-x4v3-onnx](https://huggingface.co/CoderViking/realesr-general-x4v3-onnx) | BSD-3-Clause |
+| `depth_anything_v2_small` | `depth/depth-anything-v2-small.onnx` | 99 MB | [onnx-community/depth-anything-v2-small](https://huggingface.co/onnx-community/depth-anything-v2-small) | Apache 2.0 |
 
----
+Both Real-ESRGAN exports are conversions of the official
+[Real-ESRGAN v0.2.5.0](https://github.com/xinntao/Real-ESRGAN/releases/tag/v0.2.5.0) weights and
+document their provenance and numerical verification against PyTorch in their repositories.
 
-## 2. Super-Resolution Models
+## Tensor contracts
 
-### 2.1 Model Comparison Matrix
+| Family | Input | Output | Preprocessing | Postprocessing |
+| --- | --- | --- | --- | --- |
+| BiRefNet-lite | `[1, 3, 1024, 1024]` | `[1, 1, 1024, 1024]` logits | Lanczos to 1024 square, ImageNet mean and std | Sigmoid |
+| ISNet general and anime | `[1, 3, 1024, 1024]` | `[1, 1, 1024, 1024]` probabilities | Lanczos to 1024 square, ImageNet mean, unit std | Min-max stretch |
+| U2-Netp | `[1, 3, 320, 320]` | `[1, 1, 320, 320]` probabilities | Lanczos to 320 square, ImageNet mean and std | Min-max stretch |
+| SRVGGNetCompact | `[1, 3, H, W]` in `[0, 1]` | `[1, 3, 4H, 4W]` | None | Clamp and round to bytes |
+| Depth Anything V2 | `[1, 3, H, W]`, both multiples of 14 | `[1, H, W]` relative disparity | Short side to `resolution`, ImageNet mean and std | Catmull-Rom back to source size, min-max over visible pixels |
 
-| Architecture | Variant | Parameters | File Size (FP16) | Native Scale | Ops / FLOPs | Primary Domain | License |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **SRVGGNetCompact** | `realesr-animevideov3` | 1.67M | 3.4 MB | 4x | ~40 GFLOPs (512x512) | Anime, manga, line art, webtoons | BSD-3-Clause |
-| **SRVGGNetCompact** | `realesr-general-x4v3` | 1.67M | 3.4 MB | 4x | ~40 GFLOPs (512x512) | Concept art, photos, 3D renders | BSD-3-Clause |
-| **SPAN** | `SPAN-S` / `SPANPlus` | 1.15M | 2.4 MB | 4x | ~32 GFLOPs (512x512) | High-contrast illustrations | MIT / Apache 2.0 |
-| **SAFMN** | `SAFMN-L` | 0.45M | 0.9 MB | 4x | ~12 GFLOPs (512x512) | Ultra-low power / battery-saver | MIT |
-| **OmniSR** | `OmniSR-X4` | 0.82M | 1.7 MB | 4x | ~25 GFLOPs (512x512) | Complex structural patterns | Apache 2.0 |
+The runtime checks every output shape and reports a mismatch as an error that names the model,
+instead of reading out of range or silently producing a wrong image.
 
-### 2.2 Deep Dive: SRVGGNetCompact
+## Measured performance
 
-SRVGGNetCompact is the primary recommended architecture for CropDeck due to its computational simplicity and absence of complex attention operations:
+Measured on an NVIDIA GB10 system with a 20 core Arm CPU using ONNX Runtime 1.28 on the CPU,
+release build, first run including model loading.
 
-- **Network Structure**:
-  - Input: `(1, 3, H, W)` float32 normalized to `[0.0, 1.0]`.
-  - Feature extraction: 16 convolutional layers with 64 channels, 3x3 kernels, and PReLU non-linearities.
-  - Upsampling: Sub-pixel convolution (`PixelShuffle` / `DepthToSpace`) scaling spatial dimensions by 4x.
-  - Output: `(1, 3, 4*H, 4*W)` float32 clamped to `[0.0, 1.0]`.
-- **Operational Profile**:
-  - Memory access pattern is strictly contiguous and sequential.
-  - Highly parallelizable via CPU SIMD (AVX2, AVX-512, NEON) and GPU tensor cores.
-  - Zero dynamic shape limitations; accepts arbitrary tile sizes.
-- **Latency Benchmarks (512x512 Tile)**:
-  - NVIDIA RTX 4070 (DirectML / CUDA): ~11 ms
-  - Apple M-series / AMD Ryzen 9 7950X (CPU SIMD): ~180 ms
-  - Intel Core i7-12700H (CPU SIMD): ~220 ms
+| Operation | Input | Time | Peak memory |
+| --- | --- | --- | --- |
+| `remove_background` with `birefnet_lite` | any size, runs at 1024 square | 4.3 s | 6.8 GB |
+| `remove_background` with `isnet_general` | any size | 0.75 s | 0.9 GB |
+| `remove_background` with `isnet_anime` | any size | 0.72 s | 0.8 GB |
+| `remove_background` with `u2netp` | any size | 0.17 s | 0.25 GB |
+| `upscale` with `realesr_animevideov3_x4` | 730 x 660 | 1.3 s | 0.38 GB |
+| `upscale` with `realesr_animevideov3_x4` | 284 x 1494 cutout | 1.1 s | |
+| `upscale` with `realesr_general_x4v3` | 284 x 1494 cutout | 2.0 s | |
+| `estimate_depth` | 2560 x 1440 | 0.74 s | |
+| `transcribe` caption with Gemma 4 26B A4B | 839 x 1285 cutout | 3.7 s | served by LM Studio |
 
-### 2.3 Deep Dive: SPAN (Swift Parameter-Free Attention Network)
+## Choosing a segmentation model
 
-SPAN is the secondary recommended architecture, balancing the structural fidelity of transformer models with the speed of pure convolutions:
+BiRefNet-lite produced the cleanest cutouts on the painted 3D concept sheets in `.test-asset`,
+including open regions such as the inside of a tankard handle, and it is the default. ISNet
+general is five times faster with slightly softer edges. U2-Netp is the fastest but fills
+enclosed background regions. ISNet anime targets anime characters and flat cel shading. On
+painterly 3D renders its own probabilities stay low, so the cutout comes out semi-transparent.
 
-- **Key Innovation**: Replaces standard multi-head self-attention with symmetric parameter-free activation layers, eliminating the quadratic memory complexity of standard attention mechanisms.
-- **Visual Characteristics**: Exceptional performance on fine ink lines and typography without ringing or halos.
+## Choosing an upscaler
 
----
-
-## 3. Object Picking & Background Removal Models
-
-### 3.1 Model Comparison Matrix
-
-| Model | Task Type | Architecture | Parameters | File Size (FP16) | Input Resolution | License |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **MobileSAM** | Interactive Point / Box Prompt | TinyViT Encoder + SAM Decoder | 9.6M total | 49 MB total | 1024x1024 (padded) | Apache 2.0 |
-| **SAM 2.1 Hiera-Tiny** | Interactive Point / Box Prompt | Hiera-Tiny + Memory Decoder | 38.9M total | 111 MB total | 1024x1024 (padded) | Apache 2.0 |
-| **BiRefNet-lite** | Automatic Salient Object Detection | Bilateral Reference Net (Lite) | ~40M | 105 MB | 1024x1024 dynamic | MIT |
-| **Silueta** | Automatic Salient Object Detection | Compact U-Net | 11.2M | 43 MB | 320x320 | Apache 2.0 |
-| **U2-Netp** | Automatic Salient Object Detection | Miniature U-Net | 1.1M | 4.7 MB | 320x320 | Apache 2.0 |
-
-### 3.2 Deep Dive: MobileSAM (Interactive Object Picking)
-
-MobileSAM is uniquely suited to the requirement of picking an individual character or object out of a busy scene:
-
-- **Separation of Encoder and Decoder**:
-  - **Image Encoder (`mobilesam_vit_t.onnx`, ~26 MB)**:
-    - Input: `(1, 3, 1024, 1024)` normalized image tensor.
-    - Output: Image feature embedding `(1, 256, 64, 64)`.
-    - Execution Frequency: Executed once per crop.
-  - **Mask Decoder (`mobilesam_decoder.onnx`, ~23 MB)**:
-    - Inputs:
-      - `image_embeddings`: `(1, 256, 64, 64)` from encoder.
-      - `point_coords`: `(1, N, 2)` containing user click coordinates scaled to 1024 space.
-      - `point_labels`: `(1, N)` containing `1` for foreground click.
-      - `mask_input`: Optional low-res prior mask tensor `(1, 1, 256, 256)`.
-      - `has_mask_input`: Float flag (`0.0` or `1.0`).
-      - `orig_im_size`: Source crop dimensions `(H, W)`.
-    - Output: Binary / probability mask `(1, 1, H, W)` and quality score.
-    - Latency: **~2 to 4 ms** on GPU, **~30 to 45 ms** on CPU.
-- **Single-Object Isolation Behavior**:
-  - When the user clicks an object, the decoder activates only the connected components belonging to that object.
-  - Surrounding characters, props, background scenery, and dialog bubbles are assigned probability 0.0.
-
-### 3.3 Deep Dive: BiRefNet-lite (Automatic Salient Removal)
-
-When no point prompt is supplied by the user, the pipeline uses BiRefNet-lite for automated foreground segmentation:
-
-- **Architecture**: Employs bilateral reference connections to extract high-frequency structural guidance alongside contextual semantics.
-- **Strengths**: Excels at hair strands, sheer fabrics, intricate anime weapon contours, and semi-transparent effects that cause older U-Net architectures to fail.
-- **Licensing**: Released under the permissive MIT license, making it fully compatible with commercial and open-source applications.
-
----
-
-## 4. Weights Distribution & Placement
-
-Models are stored within the pipeline's runtime asset directory:
-
-```
-pipeline/models/
-├── upscalers/
-│   ├── realesr-animevideov3-x4.onnx    # 3.4 MB
-│   ├── realesr-general-x4v3.onnx        # 3.4 MB
-│   └── span-s-x4.onnx                   # 2.4 MB
-└── segmenters/
-    ├── mobilesam_vit_t.onnx             # 26.6 MB
-    ├── mobilesam_decoder.onnx           # 23.7 MB
-    ├── birefnet-general-lite.onnx       # 105.0 MB
-    └── silueta.onnx                     # 43.0 MB
-```
-
-Total baseline footprint for interactive picking and anime upscaling is **~56 MB**, fitting comfortably within lightweight desktop application standards.
+`realesr_animevideov3_x4` has 16 body convolutions and suits illustrations, line art, and cel
+shading. `realesr_general_x4v3` has 32 body convolutions, takes about twice as long, and suits
+painterly renders and photographs.
