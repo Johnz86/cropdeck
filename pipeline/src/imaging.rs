@@ -1,11 +1,14 @@
 use std::fs;
+use std::io::Cursor;
 use std::path::Path;
 
 use fast_image_resize::images::ImageRef;
 use fast_image_resize::{
     FilterType, IntoImageView, IntoImageViewMut, ResizeAlg, ResizeOptions, Resizer,
 };
-use image::{GrayImage, ImageBuffer, ImageFormat, Luma, Pixel, Rgb, RgbImage, RgbaImage};
+use image::{
+    DynamicImage, GrayImage, ImageBuffer, ImageFormat, Luma, Pixel, Rgb, RgbImage, RgbaImage,
+};
 
 use crate::error::PipelineError;
 use crate::geometry::{BoundingBox, Dimensions, neighbor_indices};
@@ -55,6 +58,14 @@ pub fn save_gray16(image: &Gray16Image, path: &Path) -> Result<(), PipelineError
             path: path.to_path_buf(),
             source,
         })
+}
+
+pub fn encode_png(image: &RgbaImage) -> Result<Vec<u8>, PipelineError> {
+    let mut encoded = Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(image.clone())
+        .write_to(&mut encoded, ImageFormat::Png)
+        .map_err(PipelineError::EncodeImage)?;
+    Ok(encoded.into_inner())
 }
 
 #[must_use]
@@ -442,5 +453,12 @@ mod tests {
 
         assert_eq!(output.len(), 16);
         assert!(output.iter().all(|value| (value - 0.25).abs() < 1e-4));
+    }
+
+    #[test]
+    fn encode_png_produces_png_signature() {
+        let encoded = encode_png(&RgbaImage::new(2, 2)).expect("encode");
+
+        assert_eq!(&encoded[..4], &[0x89, b'P', b'N', b'G']);
     }
 }

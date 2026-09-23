@@ -85,6 +85,16 @@ pub enum PipelineError {
         body: String,
     },
 
+    #[error("response from {url} is not a valid chat completion")]
+    InvalidResponse {
+        url: String,
+        #[source]
+        source: serde_json::Error,
+    },
+
+    #[error("language model returned no text (finish reason: {finish_reason})")]
+    EmptyCompletion { finish_reason: String },
+
     #[error("checksum of {path} is {actual}, expected {expected}")]
     ChecksumMismatch {
         path: PathBuf,

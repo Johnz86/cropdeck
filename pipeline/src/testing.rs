@@ -1,6 +1,9 @@
+use std::time::Duration;
+
 use crate::assets::ModelAsset;
 use crate::error::PipelineError;
 use crate::inference::{InferenceSession, ModelProvider, Tensor};
+use crate::llm::{ChatClient, ChatRequest};
 
 pub struct FnSession<F>(F);
 
@@ -88,4 +91,25 @@ pub fn horizontal_ramp_session() -> impl InferenceSession {
             .collect();
         Ok(Tensor::new(vec![1, height, width], data))
     })
+}
+
+pub struct FakeChat {
+    reply: &'static str,
+}
+
+impl FakeChat {
+    pub const fn replying(reply: &'static str) -> Self {
+        Self { reply }
+    }
+}
+
+impl ChatClient for FakeChat {
+    fn complete(
+        &self,
+        _endpoint: &str,
+        _request: &ChatRequest<'_>,
+        _timeout: Duration,
+    ) -> Result<String, PipelineError> {
+        Ok(self.reply.to_owned())
+    }
 }

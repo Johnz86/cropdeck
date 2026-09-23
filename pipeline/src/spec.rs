@@ -8,6 +8,7 @@ use crate::geometry::BoundingBox;
 use crate::tasks::background::RemoveBackgroundStep;
 use crate::tasks::depth::DepthStep;
 use crate::tasks::resize::ResizeStep;
+use crate::tasks::transcribe::TranscribeStep;
 use crate::tasks::upscale::UpscaleStep;
 
 const SUPPORTED_VERSION: u32 = 1;
@@ -45,6 +46,7 @@ pub enum Step {
     Upscale(UpscaleStep),
     Resize(ResizeStep),
     EstimateDepth(DepthStep),
+    Transcribe(TranscribeStep),
     Save(SaveStep),
 }
 
@@ -58,6 +60,7 @@ impl Step {
             Self::Upscale(_) => "upscale",
             Self::Resize(_) => "resize",
             Self::EstimateDepth(_) => "estimate_depth",
+            Self::Transcribe(_) => "transcribe",
             Self::Save(_) => "save",
         }
     }
@@ -68,7 +71,11 @@ impl Step {
             Self::RemoveBackground(step) => Some(step.model().asset()),
             Self::Upscale(step) => Some(step.model().asset()),
             Self::EstimateDepth(step) => Some(step.model().asset()),
-            Self::Crop(_) | Self::Trim(_) | Self::Resize(_) | Self::Save(_) => None,
+            Self::Crop(_)
+            | Self::Trim(_)
+            | Self::Resize(_)
+            | Self::Transcribe(_)
+            | Self::Save(_) => None,
         }
     }
 }
@@ -150,6 +157,7 @@ mod tests {
             { "task": "save", "suffix": "_4x" },
             { "task": "resize", "mode": "fit", "width": 1024, "height": 1024 },
             { "task": "estimate_depth" },
+            { "task": "transcribe", "prompt": "Transcribe the text." },
             { "task": "remove_background" }
         ]
     }"#;
@@ -170,6 +178,7 @@ mod tests {
                 "save",
                 "resize",
                 "estimate_depth",
+                "transcribe",
                 "remove_background",
             ]
         );

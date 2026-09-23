@@ -8,6 +8,7 @@ use cropdeck_pipeline::assets::ALL_ASSETS;
 use cropdeck_pipeline::fetch::fetch_asset;
 use cropdeck_pipeline::http::http_agent;
 use cropdeck_pipeline::inference::OnnxModelProvider;
+use cropdeck_pipeline::llm::HttpChatClient;
 use cropdeck_pipeline::runner::Pipeline;
 use cropdeck_pipeline::spec::PipelineSpec;
 use tracing_subscriber::EnvFilter;
@@ -84,7 +85,8 @@ fn run(args: &RunArgs) -> Result<()> {
     let spec = PipelineSpec::from_path(&args.pipeline)?;
     let jobs = resolve_jobs(args)?;
     let mut models = OnnxModelProvider::new(args.models.path.clone());
-    let mut pipeline = Pipeline::new(&spec, &mut models);
+    let chat = HttpChatClient::new();
+    let mut pipeline = Pipeline::new(&spec, &mut models, &chat);
     let mut failures = 0usize;
     for (input, output) in &jobs {
         match pipeline.run(input, output) {

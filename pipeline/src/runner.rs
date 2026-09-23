@@ -1,3 +1,4 @@
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -5,12 +6,16 @@ use image::RgbaImage;
 use serde::Serialize;
 
 use crate::error::PipelineError;
-use crate::imaging::{crop, load_rgba, save_gray16, save_rgba, trim_transparent};
+use crate::imaging::{
+    crop, ensure_parent_dir, load_rgba, save_gray16, save_rgba, trim_transparent,
+};
 use crate::inference::ModelProvider;
+use crate::llm::ChatClient;
 use crate::spec::{PipelineSpec, Step};
 use crate::tasks::background::remove_background;
 use crate::tasks::depth::estimate_depth;
 use crate::tasks::resize::resize;
+use crate::tasks::transcribe::transcribe;
 use crate::tasks::upscale::upscale;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -23,11 +28,16 @@ pub struct JobReport {
 pub struct Pipeline<'a> {
     spec: &'a PipelineSpec,
     models: &'a mut dyn ModelProvider,
+    chat: &'a dyn ChatClient,
 }
 
 impl<'a> Pipeline<'a> {
-    pub fn new(spec: &'a PipelineSpec, models: &'a mut dyn ModelProvider) -> Self {
-        Self { spec, models }
+    pub fn new(
+        spec: &'a PipelineSpec,
+        models: &'a mut dyn ModelProvider,
+        chat: &'a dyn ChatClient,
+    ) -> Self {
+        Self { spec, models, chat }
     }
 
     pub fn run(&mut self, input: &Path, output: &Path) -> Result<JobReport, PipelineError> {
@@ -70,6 +80,11 @@ impl<'a> Pipeline<'a> {
                 save_gray16(&depth, &outputs.claim(settings.output_suffix(), "png")?)?;
                 Ok(image)
             }
+            Step::Transcribe(settings) => {
+                let text = transcribe(&image, settings, self.chat)?;
+                write_text(&outputs.claim(settings.output_suffix(), "txt")?, &text)?;
+                Ok(image)
+            }
             Step::Save(settings) => {
                 let extension = outputs.image_extension();
                 save_rgba(&image, &outputs.claim(settings.suffix(), &extension)?)?;
@@ -77,6 +92,14 @@ impl<'a> Pipeline<'a> {
             }
         }
     }
+}
+
+fn write_text(path: &Path, text: &str) -> Result<(), PipelineError> {
+    ensure_parent_dir(path)?;
+    fs::write(path, format!("{text}\n")).map_err(|source| PipelineError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 struct OutputSet {
@@ -150,7 +173,7 @@ mod tests {
 
     use super::*;
     use crate::testing::{
-        FakeModels, horizontal_ramp_session, nearest_upscale_session, square_mask_session,
+        FakeChat, FakeModels, horizontal_ramp_session, nearest_upscale_session, square_mask_session,
     };
 
     fn write_input(dir: &TempDir, width: u32, height: u32) -> PathBuf {
@@ -168,7 +191,8 @@ mod tests {
         output: &Path,
     ) -> Result<JobReport, PipelineError> {
         let spec = PipelineSpec::from_json(spec).expect("valid spec");
-        Pipeline::new(&spec, models).run(input, output)
+        let chat = FakeChat::replying("a potion bottle");
+        Pipeline::new(&spec, models, &chat).run(input, output)
     }
 
     fn file_names(report: &JobReport) -> Vec<String> {
@@ -252,6 +276,27 @@ mod tests {
         assert_eq!(file_names(&report), vec!["result_depth.png", "result.png"]);
         let depth = image::open(&report.outputs[0]).expect("depth map");
         assert_eq!(depth.color(), image::ColorType::L16);
+    }
+
+    #[test]
+    fn transcribe_step_writes_caption_next_to_output() {
+        let dir = TempDir::new().expect("temp dir");
+        let input = write_input(&dir, 8, 8);
+        let output = dir.path().join("result.png");
+        let mut models = FakeModels::default();
+        let spec = r#"{"version":1,"steps":[
+            {"task":"transcribe"},
+            {"task":"transcribe","output_suffix":"_text"}
+        ]}"#;
+
+        let report = run(spec, &mut models, &input, &output).expect("pipeline succeeds");
+
+        assert_eq!(
+            file_names(&report),
+            vec!["result.txt", "result_text.txt", "result.png"]
+        );
+        let caption = fs::read_to_string(&report.outputs[0]).expect("caption");
+        assert_eq!(caption, "a potion bottle\n");
     }
 
     #[test]

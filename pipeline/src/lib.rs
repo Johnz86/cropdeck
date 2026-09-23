@@ -5,6 +5,7 @@ pub mod geometry;
 pub mod http;
 mod imaging;
 pub mod inference;
+pub mod llm;
 mod mask;
 mod progress;
 pub mod runner;

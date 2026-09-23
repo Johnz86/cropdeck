@@ -1007,6 +1007,7 @@ name = "cropdeck-pipeline"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "clap",
  "fast_image_resize",
  "image",
