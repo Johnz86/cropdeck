@@ -6,6 +6,7 @@ use crate::assets::ModelAsset;
 use crate::error::PipelineError;
 use crate::geometry::BoundingBox;
 use crate::tasks::background::RemoveBackgroundStep;
+use crate::tasks::upscale::UpscaleStep;
 
 const SUPPORTED_VERSION: u32 = 1;
 
@@ -39,6 +40,7 @@ pub enum Step {
     Crop(BoundingBox),
     RemoveBackground(RemoveBackgroundStep),
     Trim(TrimStep),
+    Upscale(UpscaleStep),
     Save(SaveStep),
 }
 
@@ -49,6 +51,7 @@ impl Step {
             Self::Crop(_) => "crop",
             Self::RemoveBackground(_) => "remove_background",
             Self::Trim(_) => "trim",
+            Self::Upscale(_) => "upscale",
             Self::Save(_) => "save",
         }
     }
@@ -57,6 +60,7 @@ impl Step {
     pub const fn model_asset(&self) -> Option<&'static ModelAsset> {
         match self {
             Self::RemoveBackground(step) => Some(step.model().asset()),
+            Self::Upscale(step) => Some(step.model().asset()),
             Self::Crop(_) | Self::Trim(_) | Self::Save(_) => None,
         }
     }
@@ -135,6 +139,7 @@ mod tests {
             { "task": "crop", "x": 0, "y": 0, "width": 64, "height": 64 },
             { "task": "remove_background", "model": "isnet_anime", "point": { "x": 3, "y": 4 } },
             { "task": "trim", "margin": 4 },
+            { "task": "upscale", "model": "realesr_general_x4v3", "tile_size": 256 },
             { "task": "save", "suffix": "_4x" },
             { "task": "remove_background" }
         ]
@@ -152,6 +157,7 @@ mod tests {
                 "crop",
                 "remove_background",
                 "trim",
+                "upscale",
                 "save",
                 "remove_background",
             ]
@@ -168,7 +174,10 @@ mod tests {
             .map(|asset| asset.name)
             .collect();
 
-        assert_eq!(names, vec!["isnet-anime", "birefnet-lite"]);
+        assert_eq!(
+            names,
+            vec!["isnet-anime", "realesr-general-x4v3", "birefnet-lite"]
+        );
     }
 
     #[test]

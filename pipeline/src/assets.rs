@@ -39,4 +39,27 @@ pub static BIREFNET_LITE: ModelAsset = ModelAsset {
     size_bytes: 224_005_088,
 };
 
-pub static ALL_ASSETS: &[&ModelAsset] = &[&U2NETP, &ISNET_ANIME, &ISNET_GENERAL, &BIREFNET_LITE];
+pub static REALESR_ANIMEVIDEOV3_X4: ModelAsset = ModelAsset {
+    name: "realesr-animevideov3-x4",
+    relative_path: "upscalers/realesr-animevideov3-x4.onnx",
+    url: "https://huggingface.co/skillsafe-ai/realesr-animevideov3/resolve/main/model.onnx",
+    sha256: "78baa685a1a92cac6e14ab2af2a8ad0ef56fa48629563b1414e3a7acc54d86e2",
+    size_bytes: 2_492_908,
+};
+
+pub static REALESR_GENERAL_X4V3: ModelAsset = ModelAsset {
+    name: "realesr-general-x4v3",
+    relative_path: "upscalers/realesr-general-x4v3.onnx",
+    url: "https://huggingface.co/CoderViking/realesr-general-x4v3-onnx/resolve/main/realesr-general-x4v3.onnx",
+    sha256: "1940a93ee08283a0a7286183186357b1688fe9fa8ede74604b424586aaddf112",
+    size_bytes: 4_866_417,
+};
+
+pub static ALL_ASSETS: &[&ModelAsset] = &[
+    &U2NETP,
+    &ISNET_ANIME,
+    &ISNET_GENERAL,
+    &BIREFNET_LITE,
+    &REALESR_ANIMEVIDEOV3_X4,
+    &REALESR_GENERAL_X4V3,
+];

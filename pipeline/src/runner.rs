@@ -9,6 +9,7 @@ use crate::imaging::{crop, load_rgba, save_rgba, trim_transparent};
 use crate::inference::ModelProvider;
 use crate::spec::{PipelineSpec, Step};
 use crate::tasks::background::remove_background;
+use crate::tasks::upscale::upscale;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct JobReport {
@@ -60,6 +61,7 @@ impl<'a> Pipeline<'a> {
             Step::Crop(bounds) => crop(&image, *bounds),
             Step::RemoveBackground(settings) => remove_background(&image, settings, self.models),
             Step::Trim(settings) => trim_transparent(&image, settings.margin()),
+            Step::Upscale(settings) => upscale(&image, settings, self.models),
             Step::Save(settings) => {
                 let extension = outputs.image_extension();
                 save_rgba(&image, &outputs.claim(settings.suffix(), &extension)?)?;
@@ -139,7 +141,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::testing::{FakeModels, square_mask_session};
+    use crate::testing::{FakeModels, nearest_upscale_session, square_mask_session};
 
     fn write_input(dir: &TempDir, width: u32, height: u32) -> PathBuf {
         let path = dir.path().join("input.png");
@@ -191,6 +193,26 @@ mod tests {
         let trimmed = image::open(&output).expect("final");
         assert_eq!((cutout.width(), cutout.height()), (40, 20));
         assert!((20..40).contains(&trimmed.width()) && (10..20).contains(&trimmed.height()));
+    }
+
+    #[test]
+    fn upscale_step_enlarges_working_image() {
+        let dir = TempDir::new().expect("temp dir");
+        let input = write_input(&dir, 10, 6);
+        let output = dir.path().join("result.png");
+        let mut models = FakeModels::with_session(nearest_upscale_session(4));
+
+        run(
+            r#"{"version":1,"steps":[{"task":"upscale"}]}"#,
+            &mut models,
+            &input,
+            &output,
+        )
+        .expect("pipeline succeeds");
+
+        let upscaled = image::open(&output).expect("final");
+        assert_eq!((upscaled.width(), upscaled.height()), (40, 24));
+        assert_eq!(models.loaded(), vec!["realesr-animevideov3-x4"]);
     }
 
     #[test]

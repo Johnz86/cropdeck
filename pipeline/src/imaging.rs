@@ -7,7 +7,7 @@ use fast_image_resize::{
 use image::{GrayImage, ImageBuffer, ImageFormat, Pixel, Rgb, RgbImage, RgbaImage};
 
 use crate::error::PipelineError;
-use crate::geometry::{BoundingBox, Dimensions};
+use crate::geometry::{BoundingBox, Dimensions, neighbor_indices};
 
 const JPEG_BACKGROUND: Rgb<u8> = Rgb([255, 255, 255]);
 
@@ -59,6 +59,11 @@ pub fn flatten_onto(image: &RgbaImage, background: Rgb<u8>) -> RgbImage {
             }));
         });
     flattened
+}
+
+#[must_use]
+pub fn is_opaque(image: &RgbaImage) -> bool {
+    image.pixels().all(|pixel| pixel[3] == u8::MAX)
 }
 
 #[must_use]
@@ -145,6 +150,54 @@ pub fn trim_transparent(image: &RgbaImage, margin: u32) -> Result<RgbaImage, Pip
     crop(image, bounds)
 }
 
+pub fn bleed_transparent_colors(image: &mut RgbaImage, radius: u32) {
+    let (width, height) = (image.width() as usize, image.height() as usize);
+    let mut filled: Vec<bool> = image.pixels().map(|pixel| pixel[3] > 0).collect();
+    let mut queued = filled.clone();
+    let neighbors = |index: usize| neighbor_indices(index, width, height);
+    let mut frontier: Vec<usize> = (0..filled.len())
+        .filter(|&index| !filled[index] && neighbors(index).any(|neighbor| filled[neighbor]))
+        .collect();
+    frontier.iter().for_each(|&index| queued[index] = true);
+
+    for _ in 0..radius {
+        if frontier.is_empty() {
+            break;
+        }
+        let colors: Vec<[u8; 3]> = frontier
+            .iter()
+            .map(|&index| {
+                let (sum, count) = neighbors(index).filter(|&neighbor| filled[neighbor]).fold(
+                    ([0u32; 3], 0u32),
+                    |(mut sum, count), neighbor| {
+                        let pixel = image.as_raw()[neighbor * 4..neighbor * 4 + 3].iter();
+                        sum.iter_mut()
+                            .zip(pixel)
+                            .for_each(|(acc, &v)| *acc += u32::from(v));
+                        (sum, count + 1)
+                    },
+                );
+                sum.map(|channel| ((channel + count / 2) / count) as u8)
+            })
+            .collect();
+        let raw: &mut [u8] = image;
+        frontier.iter().zip(&colors).for_each(|(&index, color)| {
+            raw[index * 4..index * 4 + 3].copy_from_slice(color);
+            filled[index] = true;
+        });
+        let mut next = Vec::with_capacity(frontier.len() + 8);
+        frontier.iter().for_each(|&index| {
+            neighbors(index).for_each(|neighbor| {
+                if !queued[neighbor] {
+                    queued[neighbor] = true;
+                    next.push(neighbor);
+                }
+            });
+        });
+        frontier = next;
+    }
+}
+
 pub fn resized<P>(
     image: &ImageBuffer<P, Vec<P::Subpixel>>,
     target: Dimensions,
@@ -188,6 +241,40 @@ mod tests {
     use image::Rgba;
 
     use super::*;
+
+    #[test]
+    fn bleed_fills_neighbors_without_changing_alpha() {
+        let mut image = RgbaImage::new(3, 3);
+        image.put_pixel(1, 1, Rgba([200, 100, 50, 255]));
+
+        bleed_transparent_colors(&mut image, 1);
+
+        assert_eq!(image.get_pixel(1, 1), &Rgba([200, 100, 50, 255]));
+        assert_eq!(image.get_pixel(0, 0), &Rgba([200, 100, 50, 0]));
+        assert_eq!(image.get_pixel(2, 1), &Rgba([200, 100, 50, 0]));
+    }
+
+    #[test]
+    fn bleed_stops_after_radius() {
+        let mut image = RgbaImage::new(5, 1);
+        image.put_pixel(0, 0, Rgba([90, 90, 90, 255]));
+
+        bleed_transparent_colors(&mut image, 2);
+
+        assert_eq!(image.get_pixel(2, 0), &Rgba([90, 90, 90, 0]));
+        assert_eq!(image.get_pixel(3, 0), &Rgba([0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn bleed_averages_distinct_neighbors() {
+        let mut image = RgbaImage::new(3, 1);
+        image.put_pixel(0, 0, Rgba([100, 0, 0, 255]));
+        image.put_pixel(2, 0, Rgba([200, 0, 0, 255]));
+
+        bleed_transparent_colors(&mut image, 1);
+
+        assert_eq!(image.get_pixel(1, 0), &Rgba([150, 0, 0, 0]));
+    }
 
     #[test]
     fn split_and_join_roundtrip() {
@@ -246,6 +333,15 @@ mod tests {
         let flattened = flatten_onto(&image, Rgb([255, 255, 255]));
 
         assert_eq!(flattened.get_pixel(0, 0), &Rgb([127, 127, 127]));
+    }
+
+    #[test]
+    fn opacity_detection() {
+        let mut image = RgbaImage::from_pixel(2, 2, Rgba([0, 0, 0, 255]));
+        assert!(is_opaque(&image));
+
+        image.put_pixel(1, 1, Rgba([0, 0, 0, 254]));
+        assert!(!is_opaque(&image));
     }
 
     #[test]

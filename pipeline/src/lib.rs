@@ -12,3 +12,4 @@ pub mod spec;
 pub mod tasks;
 #[cfg(test)]
 mod testing;
+mod tiling;

@@ -62,3 +62,20 @@ pub fn square_mask_session(side: usize) -> impl InferenceSession {
         Ok(Tensor::new(vec![1, 1, side, side], data))
     })
 }
+
+pub fn nearest_upscale_session(scale: usize) -> impl InferenceSession {
+    FnSession(move |input: Tensor| {
+        let (height, width) = input.spatial_size().expect("image tensor");
+        let (out_height, out_width) = (height * scale, width * scale);
+        let data = (0..3)
+            .flat_map(|channel| {
+                let plane = &input.data()[channel * height * width..(channel + 1) * height * width];
+                (0..out_height * out_width).map(move |index| {
+                    let (x, y) = (index % out_width / scale, index / out_width / scale);
+                    plane[y * width + x]
+                })
+            })
+            .collect();
+        Ok(Tensor::new(vec![1, 3, out_height, out_width], data))
+    })
+}
