@@ -213,8 +213,9 @@ download cannot race a job that uses the model. Import document reads a JSON pip
 Export document writes the enabled steps as a runnable document. Both use native file dialogs.
 
 CropDeck looks for the bundled `cropdeck-pipeline` beside the application executable and then on
-`PATH`. It is built separately with `cargo build --release -p cropdeck-pipeline` and is not yet in
-release archives. Other protocol-1 executables can supply their own catalog and templates.
+`PATH`. A workspace `cargo build` or `cargo build --release` builds it into the same target
+directory as CropDeck, so the two stay in step during development, but it is not yet in release
+archives. Other protocol-1 executables can supply their own catalog and templates.
 Command programs instead take an executable and one argument per line. The tokens `{input}`,
 `{input_stem}`, and `{output_dir}` are substituted within each argument without a shell. A command
 program controls its own writes, so CropDeck cannot guarantee that it will avoid overwriting files.

@@ -79,7 +79,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Test on the target platform
         run: cargo test -p cropdeck --all-features --locked
-      - run: cargo build --release --locked
+      - run: cargo build --release --locked -p cropdeck
 
       - name: Package Windows executable
         if: runner.os == 'Windows'

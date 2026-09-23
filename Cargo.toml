@@ -5,10 +5,11 @@ edition = "2024"
 rust-version = "1.95"
 description = "A fast native crop extraction workstation for tall sequential images"
 license = "MIT OR Apache-2.0"
+default-run = "cropdeck"
 
 [workspace]
 members = ["xtask", "pipeline"]
-default-members = ["."]
+default-members = [".", "pipeline"]
 resolver = "3"
 
 [dependencies]
