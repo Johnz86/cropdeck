@@ -164,11 +164,12 @@ fn run(args: &RunArgs, spec: &PipelineSpec, jobs: &[(PathBuf, PathBuf)]) -> Resu
             }),
             Err(error) => {
                 failures += 1;
+                let error = format!("{:#}", anyhow::Error::from(error));
+                tracing::error!(input = %input.display(), "{error}");
                 emit(RunEvent::JobFailed {
                     input: input.clone(),
-                    error: format!("{error:#}"),
+                    error,
                 });
-                tracing::error!(input = %input.display(), "{:#}", anyhow::Error::from(error));
             }
         }
     }

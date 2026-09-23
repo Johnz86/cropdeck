@@ -43,8 +43,10 @@ a matching checksum are skipped. The models directory defaults to `models` and c
 every output is named after its input stem with a `.png` extension. It refuses to overwrite an
 existing final or side output by default. Use `--on-exists increment` to select the first free
 stem, including when the requested output names the input, or `--on-exists overwrite` when
-replacement is intentional. Every output is staged in its
-destination directory and published only after the write finishes. Logs go to standard error;
+replacement is intentional, although even then a job never replaces an output that an earlier job
+of the same invocation wrote. Every output is staged in its destination directory, published only
+after the write finishes, and receives the permissions of a newly created file under the current
+umask. Logs go to standard error;
 standard output contains one JSON event per line. The process exits with code 1 when any input
 fails, but it still processes the remaining inputs. Invalid arguments or documents exit with code
 2.
@@ -124,7 +126,9 @@ an empty `save` suffix uses `_snapshot` to avoid duplicating the final image pat
 the same job can never share a path, and no output may overwrite the input, even
 through `..` components or symbolic links, because paths are compared after canonicalization.
 `increment` moves an input-name collision to a free stem; duplicate step outputs are rejected
-before any step runs. Claimed paths are remembered for
+before any step runs. Output suffixes may not contain `/`, `\`, `:`, or NUL, so every output
+stays in the output directory, and a document in which two steps write the same side output is
+already rejected by `validate`. Claimed paths are remembered for
 the whole invocation, so a later job cannot overwrite a side output of an earlier one either, and
 with `--output-dir` two inputs that would produce the same output name, such as `a/page.png` and
 `b/page.jpg`, are rejected before any job starts. Downloaded models are written with mode 0644 on

@@ -5,16 +5,15 @@ use std::path::Path;
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use tempfile::NamedTempFile;
-
-#[cfg(unix)]
-const SHARED_FILE_MODE: u32 = 0o644;
 use ureq::Agent;
 
 use crate::assets::ModelAsset;
 use crate::error::PipelineError;
 use crate::imaging::ensure_parent_dir;
 use crate::progress::byte_progress;
+use crate::staging::staging_file;
+
+const SHARED_FILE_MODE: u32 = 0o644;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -86,7 +85,8 @@ pub fn fetch_asset_with(
     }
     ensure_parent_dir(&path)?;
     let directory = path.parent().unwrap_or(models_dir);
-    let staging = staging_file(directory).map_err(PipelineError::io_at(directory))?;
+    let staging =
+        staging_file(directory, "", SHARED_FILE_MODE).map_err(PipelineError::io_at(directory))?;
     let digest = download(source, asset, staging.as_file(), emit)?;
     if digest != asset.sha256 {
         return Err(PipelineError::ChecksumMismatch {
@@ -103,19 +103,6 @@ pub fn fetch_asset_with(
         model: asset.name.to_owned(),
     });
     Ok(FetchOutcome::Downloaded)
-}
-
-#[cfg(unix)]
-fn staging_file(directory: &Path) -> io::Result<NamedTempFile> {
-    use std::os::unix::fs::PermissionsExt;
-    tempfile::Builder::new()
-        .permissions(std::fs::Permissions::from_mode(SHARED_FILE_MODE))
-        .tempfile_in(directory)
-}
-
-#[cfg(not(unix))]
-fn staging_file(directory: &Path) -> io::Result<NamedTempFile> {
-    NamedTempFile::new_in(directory)
 }
 
 fn download(

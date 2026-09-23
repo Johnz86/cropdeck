@@ -77,6 +77,34 @@ fn fetch_reads_stdin_without_contacting_a_model_source_when_no_models_are_needed
 }
 
 #[test]
+fn failed_jobs_report_the_underlying_cause() {
+    let directory = TempDir::new().expect("temporary directory");
+    let missing = directory.path().join("missing.png");
+    let output = directory.path().join("result.png");
+
+    let result = command(
+        &[
+            "run",
+            "--pipeline",
+            "-",
+            "--output",
+            output.to_str().expect("output path"),
+            missing.to_str().expect("input path"),
+        ],
+        Some(r#"{"version":1,"steps":[]}"#),
+    );
+
+    assert_eq!(result.status.code(), Some(1));
+    let events = lines(&result.stdout);
+    let failure = events
+        .iter()
+        .find(|event| event["event"] == "job_failed")
+        .expect("job_failed event");
+    let error = failure["error"].as_str().expect("error text");
+    assert!(error.contains("(os error"), "{error}");
+}
+
+#[test]
 fn run_reads_stdin_emits_events_and_increments_existing_outputs() {
     let directory = TempDir::new().expect("temporary directory");
     let input = directory.path().join("input.png");

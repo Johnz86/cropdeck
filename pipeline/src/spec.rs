@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -15,10 +16,73 @@ use crate::tasks::upscale::UpscaleStep;
 const SUPPORTED_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "SpecDocument")]
 pub struct PipelineSpec {
-    version: SpecVersion,
     steps: Vec<Step>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpecDocument {
+    #[serde(rename = "version")]
+    _version: SpecVersion,
+    steps: Vec<Step>,
+}
+
+impl TryFrom<SpecDocument> for PipelineSpec {
+    type Error = String;
+
+    fn try_from(document: SpecDocument) -> Result<Self, Self::Error> {
+        let mut first_writer = HashMap::with_capacity(document.steps.len());
+        for (index, output) in document
+            .steps
+            .iter()
+            .enumerate()
+            .filter_map(|(index, step)| step.side_output().map(|output| (index, output)))
+        {
+            if let Some(earlier) = first_writer.insert(output, index) {
+                return Err(format!(
+                    "steps {} and {} both write the side output with suffix {:?}",
+                    earlier + 1,
+                    index + 1,
+                    output.suffix
+                ));
+            }
+        }
+        Ok(Self {
+            steps: document.steps,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub(crate) struct OutputSuffix(String);
+
+impl OutputSuffix {
+    pub(crate) fn fixed(suffix: &'static str) -> Self {
+        Self(String::from(suffix))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for OutputSuffix {
+    type Error = String;
+
+    fn try_from(suffix: String) -> Result<Self, Self::Error> {
+        match suffix
+            .chars()
+            .find(|&character| matches!(character, '/' | '\\' | ':' | '\0'))
+        {
+            Some(forbidden) => Err(format!(
+                "output suffix {suffix:?} contains the forbidden character {forbidden:?}"
+            )),
+            None => Ok(Self(suffix)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -99,7 +163,7 @@ impl Step {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct SideOutput<'a> {
     pub(crate) suffix: &'a str,
     pub(crate) extension: Option<&'static str>,
@@ -120,7 +184,7 @@ impl TrimStep {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct SaveStep {
-    suffix: String,
+    suffix: OutputSuffix,
 }
 
 pub(crate) const DEFAULT_SAVE_SUFFIX: &str = "_snapshot";
@@ -128,17 +192,16 @@ pub(crate) const DEFAULT_SAVE_SUFFIX: &str = "_snapshot";
 impl Default for SaveStep {
     fn default() -> Self {
         Self {
-            suffix: String::from(DEFAULT_SAVE_SUFFIX),
+            suffix: OutputSuffix::fixed(DEFAULT_SAVE_SUFFIX),
         }
     }
 }
 
 impl SaveStep {
     pub(crate) fn suffix(&self) -> &str {
-        if self.suffix.is_empty() {
-            DEFAULT_SAVE_SUFFIX
-        } else {
-            &self.suffix
+        match self.suffix.as_str() {
+            "" => DEFAULT_SAVE_SUFFIX,
+            suffix => suffix,
         }
     }
 }
@@ -280,6 +343,48 @@ mod tests {
         for example in examples {
             PipelineSpec::from_json(example).expect("bundled example is valid");
         }
+    }
+
+    #[test]
+    fn rejects_output_suffixes_that_leave_the_output_directory() {
+        for suffix in ["/../escaped", "\\\\escaped", "c:escaped", "nul\\u0000"] {
+            for step in [
+                format!(r#"{{"task":"save","suffix":"{suffix}"}}"#),
+                format!(r#"{{"task":"estimate_depth","output_suffix":"{suffix}"}}"#),
+                format!(r#"{{"task":"transcribe","output_suffix":"{suffix}"}}"#),
+            ] {
+                let document = format!(r#"{{"version":1,"steps":[{step}]}}"#);
+
+                let result = PipelineSpec::from_json(&document);
+
+                assert!(result.is_err(), "accepted {document}");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_steps_that_write_the_same_side_output() {
+        let result = PipelineSpec::from_json(
+            r#"{"version":1,"steps":[{"task":"transcribe"},{"task":"transcribe"}]}"#,
+        );
+
+        let message = result.expect_err("duplicate side output").to_string();
+        assert!(message.contains("steps 1 and 2"), "{message}");
+    }
+
+    #[test]
+    fn accepts_side_outputs_that_differ_in_suffix_or_extension() {
+        let result = PipelineSpec::from_json(
+            r#"{"version":1,"steps":[
+                {"task":"transcribe"},
+                {"task":"transcribe","json_schema":{"type":"object"}},
+                {"task":"transcribe","output_suffix":"_text"},
+                {"task":"save"},
+                {"task":"estimate_depth"}
+            ]}"#,
+        );
+
+        assert!(result.is_ok());
     }
 
     #[test]

@@ -5,18 +5,20 @@ use std::time::Instant;
 
 use image::{ImageFormat, RgbaImage};
 use serde::Serialize;
-use tempfile::Builder;
 
 use crate::error::PipelineError;
 use crate::imaging::{crop, load_rgba, save_gray16, save_rgba, trim_transparent};
 use crate::inference::ModelProvider;
 use crate::llm::ChatClient;
 use crate::spec::{PipelineSpec, Step};
+use crate::staging::staging_file;
 use crate::tasks::background::remove_background;
 use crate::tasks::depth::estimate_depth;
 use crate::tasks::resize::resize;
 use crate::tasks::transcribe::transcribe;
 use crate::tasks::upscale::upscale;
+
+const CREATED_FILE_MODE: u32 = 0o666;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct JobReport {
@@ -184,10 +186,8 @@ fn save_output(
         .expect("planned output has a parent directory");
     let suffix = path.extension().expect("planned output has an extension");
     let suffix = format!(".{}", suffix.to_string_lossy());
-    let staging = Builder::new()
-        .suffix(&suffix)
-        .tempfile_in(parent)
-        .map_err(PipelineError::io_at(parent))?;
+    let staging =
+        staging_file(parent, &suffix, CREATED_FILE_MODE).map_err(PipelineError::io_at(parent))?;
     write(staging.path())?;
     let result = match on_exists {
         OnExists::Overwrite => staging.persist(path),
@@ -273,20 +273,15 @@ impl<'a> OutputSet<'a> {
                     input_collision = Some(path);
                 }
             }
-            if on_exists == OnExists::Overwrite {
-                if let Some(path) = input_collision {
-                    return Err(PipelineError::OutputCollision(path.clone()));
-                }
-                break paths;
-            }
+            let keeps_existing_files = on_exists != OnExists::Overwrite;
             let occupied = input_collision.or_else(|| {
                 paths
                     .iter()
-                    .find(|path| claimed.contains(*path) || path.exists())
+                    .find(|path| claimed.contains(*path) || (keeps_existing_files && path.exists()))
             });
             match (on_exists, occupied) {
                 (_, None) => break paths,
-                (OnExists::Fail, Some(path)) => {
+                (OnExists::Fail | OnExists::Overwrite, Some(path)) => {
                     return Err(PipelineError::OutputCollision((*path).clone()));
                 }
                 (OnExists::Increment, Some(_)) => {
@@ -295,7 +290,6 @@ impl<'a> OutputSet<'a> {
                         .checked_add(1)
                         .ok_or_else(|| PipelineError::OutputCollision(output.to_path_buf()))?;
                 }
-                (OnExists::Overwrite, Some(_)) => unreachable!("handled above"),
             }
         };
         let final_output = planned[0].clone();
@@ -643,14 +637,14 @@ mod tests {
     }
 
     #[test]
-    fn refuses_colliding_side_outputs() {
+    fn refuses_side_outputs_that_collide_for_png_outputs() {
         let dir = TempDir::new().expect("temp dir");
         let input = write_input(&dir, 4, 4);
         let output = dir.path().join("result.png");
         let mut models = FakeModels::default();
         let spec = r#"{"version":1,"steps":[
             {"task":"save","suffix":"_a"},
-            {"task":"save","suffix":"_a"}
+            {"task":"estimate_depth","output_suffix":"_a"}
         ]}"#;
 
         let result = run(spec, &mut models, &input, &output);
@@ -854,6 +848,53 @@ mod tests {
 
         assert!(image::open(&side).is_ok());
         assert!(image::open(&output).is_ok());
+    }
+
+    #[test]
+    fn overwrite_policy_refuses_outputs_of_earlier_jobs() {
+        let dir = TempDir::new().expect("temp dir");
+        let first = write_input(&dir, 4, 4);
+        let second = dir.path().join("other.png");
+        fs::copy(&first, &second).expect("second input");
+        let spec =
+            PipelineSpec::from_json(r#"{"version":1,"steps":[{"task":"save","suffix":"_4x"}]}"#)
+                .expect("valid spec");
+        let mut models = FakeModels::default();
+        let chat = FakeChat::replying("unused");
+        let mut pipeline = Pipeline::new(&spec, &mut models, &chat);
+        let out = dir.path().join("out");
+        pipeline
+            .run_with(&first, &out.join("a.png"), OnExists::Overwrite, &mut |_| {})
+            .expect("first job succeeds");
+
+        let result = pipeline.run_with(
+            &second,
+            &out.join("a_4x.png"),
+            OnExists::Overwrite,
+            &mut |_| {},
+        );
+
+        assert!(matches!(result, Err(PipelineError::OutputCollision(_))));
+        let snapshot = image::open(out.join("a_4x.png")).expect("first snapshot stays");
+        assert_eq!((snapshot.width(), snapshot.height()), (4, 4));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn outputs_get_the_permissions_of_newly_created_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().expect("temp dir");
+        let input = write_input(&dir, 4, 4);
+        let output = dir.path().join("result.png");
+        let reference = dir.path().join("reference");
+        fs::File::create(&reference).expect("reference file");
+        let mut models = FakeModels::default();
+
+        run(r#"{"version":1,"steps":[]}"#, &mut models, &input, &output)
+            .expect("pipeline succeeds");
+
+        let mode = |path: &Path| fs::metadata(path).expect("metadata").permissions().mode();
+        assert_eq!(mode(&output), mode(&reference));
     }
 
     #[test]

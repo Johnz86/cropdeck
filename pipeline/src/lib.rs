@@ -11,6 +11,7 @@ mod mask;
 mod progress;
 pub mod runner;
 pub mod spec;
+mod staging;
 mod tasks;
 #[cfg(test)]
 mod testing;

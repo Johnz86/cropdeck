@@ -16,6 +16,7 @@ use crate::llm::{
     ChatClient, ChatMessage, ChatRequest, ContentPart, ImageUrl, NamedSchema, ReasoningEffort,
     ResponseFormat,
 };
+use crate::spec::OutputSuffix;
 use crate::tasks::resize::FitBounds;
 
 const SCHEMA_NAME: &str = "transcription";
@@ -40,7 +41,7 @@ pub(crate) struct TranscribeStep {
     json_schema: Option<Map<String, Value>>,
     max_image_edge: NonZeroU32,
     timeout_seconds: u64,
-    output_suffix: String,
+    output_suffix: OutputSuffix,
 }
 
 impl Default for TranscribeStep {
@@ -56,14 +57,14 @@ impl Default for TranscribeStep {
             json_schema: None,
             max_image_edge: DEFAULT_MAX_IMAGE_EDGE,
             timeout_seconds: 300,
-            output_suffix: String::new(),
+            output_suffix: OutputSuffix::default(),
         }
     }
 }
 
 impl TranscribeStep {
     pub(crate) fn output_suffix(&self) -> &str {
-        &self.output_suffix
+        self.output_suffix.as_str()
     }
 
     pub(crate) const fn output_extension(&self) -> &'static str {

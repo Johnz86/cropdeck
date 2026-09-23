@@ -10,6 +10,7 @@ use crate::error::PipelineError;
 use crate::geometry::Dimensions;
 use crate::imaging::{Gray16Image, resized_color_channels, resized_f32_plane};
 use crate::inference::{ModelProvider, Normalization, image_to_nchw, value_range};
+use crate::spec::OutputSuffix;
 
 const PATCH_SIZE: u32 = 14;
 const MAX_ASPECT_RATIO: u32 = 4;
@@ -36,7 +37,7 @@ impl DepthModel {
 pub(crate) struct DepthStep {
     model: DepthModel,
     resolution: NonZeroU32,
-    output_suffix: String,
+    output_suffix: OutputSuffix,
 }
 
 impl Default for DepthStep {
@@ -44,7 +45,7 @@ impl Default for DepthStep {
         Self {
             model: DepthModel::default(),
             resolution: DEFAULT_RESOLUTION,
-            output_suffix: String::from(DEFAULT_OUTPUT_SUFFIX),
+            output_suffix: OutputSuffix::fixed(DEFAULT_OUTPUT_SUFFIX),
         }
     }
 }
@@ -55,10 +56,9 @@ impl DepthStep {
     }
 
     pub(crate) fn output_suffix(&self) -> &str {
-        if self.output_suffix.is_empty() {
-            DEFAULT_OUTPUT_SUFFIX
-        } else {
-            &self.output_suffix
+        match self.output_suffix.as_str() {
+            "" => DEFAULT_OUTPUT_SUFFIX,
+            suffix => suffix,
         }
     }
 }
