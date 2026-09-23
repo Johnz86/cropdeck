@@ -1,0 +1,28 @@
+[package]
+name = "cropdeck-pipeline"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "CropDeck post-crop enhancement pipeline"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+anyhow = "1.0.104"
+clap = { version = "4.5.51", features = ["derive"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+thiserror = "2.0.20"
+
+[features]
+default = ["onnx"]
+onnx = ["dep:ort"]
+
+[dependencies.ort]
+version = "2.0.0-rc.13"
+optional = true
+default-features = false
+features = ["std", "download-binaries", "copy-dylibs", "tls-native"]
+
+[dev-dependencies]
+tempfile = "3.27.0"

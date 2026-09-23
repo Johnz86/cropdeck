@@ -7,7 +7,7 @@ description = "A fast native crop extraction workstation for tall sequential ima
 license = "MIT OR Apache-2.0"
 
 [workspace]
-members = ["xtask"]
+members = ["xtask", "pipeline"]
 default-members = ["."]
 resolver = "3"
 
