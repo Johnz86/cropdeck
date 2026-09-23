@@ -129,3 +129,4 @@ The transcription test additionally needs LM Studio serving `google/gemma-4-26b-
 | [Algorithms](docs/algorithms.md) | Mask handling, color bleed, tiling, resampling, depth quantization |
 | [Inference engine](docs/engine_guide.md) | ONNX Runtime setup, threading, hardware acceleration status |
 | [Roadmap](docs/roadmap.md) | Candidate tasks for future pipeline versions |
+| [Model research](docs/research.md) | State of the art survey of low-resource models per task, September 2026 |
