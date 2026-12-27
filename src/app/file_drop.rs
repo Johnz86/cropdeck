@@ -54,7 +54,7 @@ fn invitation(outcome: &Result<DroppedSource, DropRejection>) -> (String, Color3
 
 fn paint_invitation(context: &egui::Context, outcome: &Result<DroppedSource, DropRejection>) {
     let (text, color) = invitation(outcome);
-    let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("cropdeck_file_drop"));
+    let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("cropdeck_file_drop"));
     let rect = context.content_rect();
     let painter = context.layer_painter(layer);
     painter.rect_filled(rect, 0.0, OVERLAY_FILL);

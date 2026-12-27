@@ -569,7 +569,7 @@ impl CropDeckApp {
     pub(super) fn pipeline_dialog(&mut self, context: &egui::Context) {
         self.request_bundled_templates();
         self.request_catalog_for_selection();
-        let modal = egui::Modal::new(egui::Id::new("cropdeck_pipelines")).show(context, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("cropdeck_pipelines")).show(context, |ui| {
             let (width, body_height, stacked) = modal_dimensions(context.content_rect().size());
             ui.set_width(width);
             ui.heading("Pipelines");
@@ -694,7 +694,7 @@ impl CropDeckApp {
                         ui.dnd_drop_zone::<PipelineDrag, _>(egui::Frame::NONE, |ui| {
                             ui.horizontal(|ui| {
                                 ui.dnd_drag_source(
-                                    egui::Id::new(("pipeline", definition.id)),
+                                    egui::Id::unique(("pipeline", definition.id)),
                                     PipelineDrag(index),
                                     |ui| {
                                         ui.label("::");
@@ -1044,7 +1044,7 @@ impl CropDeckApp {
             let (zone, dropped) = ui.dnd_drop_zone::<StepDrag, _>(egui::Frame::NONE, |ui| {
                 ui.horizontal(|ui| {
                     ui.dnd_drag_source(
-                        egui::Id::new(("step", definition.id, index)),
+                        egui::Id::unique(("step", definition.id, index)),
                         StepDrag(index),
                         |ui| {
                             ui.label("::");

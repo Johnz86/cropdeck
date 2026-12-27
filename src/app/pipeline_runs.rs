@@ -222,19 +222,20 @@ enum QueueAction {
 
 impl CropDeckApp {
     pub(super) fn quit_confirmation(&mut self, context: &egui::Context) {
-        let modal = egui::Modal::new(egui::Id::new("cropdeck_pipeline_quit")).show(context, |ui| {
-            ui.heading("Quit while pipelines are running?");
-            ui.label(format!(
-                "{} pipeline jobs are running or waiting.",
-                self.pipeline_runs.pending_count()
-            ));
-            ui.horizontal(|ui| {
-                let quit = ui.button("Quit").clicked();
-                let keep = ui.button("Keep running").clicked();
-                (quit, keep)
-            })
-            .inner
-        });
+        let modal =
+            egui::Modal::new(egui::Id::unique("cropdeck_pipeline_quit")).show(context, |ui| {
+                ui.heading("Quit while pipelines are running?");
+                ui.label(format!(
+                    "{} pipeline jobs are running or waiting.",
+                    self.pipeline_runs.pending_count()
+                ));
+                ui.horizontal(|ui| {
+                    let quit = ui.button("Quit").clicked();
+                    let keep = ui.button("Keep running").clicked();
+                    (quit, keep)
+                })
+                .inner
+            });
         if modal.inner.0 {
             self.quit_confirmed = true;
             self.quit_confirmation_open = false;
@@ -480,8 +481,9 @@ impl CropDeckApp {
         };
         let mut configure = false;
         let mut cancel = false;
-        let modal =
-            egui::Modal::new(egui::Id::new("cropdeck_quick_pipeline_picker")).show(context, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("cropdeck_quick_pipeline_picker")).show(
+            context,
+            |ui| {
                 ui.set_width(360.0_f32.min((context.content_rect().width() - 32.0).max(1.0)));
                 ui.heading("Choose pipeline");
                 ui.separator();
@@ -514,7 +516,8 @@ impl CropDeckApp {
                         cancel = true;
                     }
                 });
-            });
+            },
+        );
         if let Some(pipeline) = chosen {
             self.arm_quick_pipeline(pipeline);
             if picker.intent == PickerIntent::RunFiles {

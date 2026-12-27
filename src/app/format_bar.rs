@@ -283,7 +283,7 @@ fn icon_tile(
 ) -> egui::Response {
     let (rectangle, response) = ui.allocate_exact_size(metrics.size, Sense::click());
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, label)
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label)
     });
     let visuals = ui.style().interact_selectable(&response, selected);
     let painter = ui.painter();

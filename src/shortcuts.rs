@@ -226,6 +226,8 @@ pub fn chord_from_event(event: &Event, modifiers: Modifiers) -> Option<(Chord, b
         Event::Key { .. }
         | Event::Cut
         | Event::Paste(_)
+        | Event::PasteImage(_)
+        | Event::MiddleClickPaste { .. }
         | Event::Text(_)
         | Event::PointerMoved(_)
         | Event::MouseMoved(_)
@@ -238,8 +240,7 @@ pub fn chord_from_event(event: &Event, modifiers: Modifiers) -> Option<(Chord, b
         | Event::Touch { .. }
         | Event::MouseWheel { .. }
         | Event::WindowFocused(_)
-        | Event::AccessKitActionRequest(_)
-        | Event::Screenshot { .. } => None,
+        | Event::AccessKitActionRequest(_) => None,
     }
 }
 

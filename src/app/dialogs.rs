@@ -25,7 +25,7 @@ pub(super) fn dialog_footer(ui: &mut egui::Ui) -> bool {
 
 impl CropDeckApp {
     pub(super) fn settings_dialog(&mut self, context: &egui::Context) {
-        let modal = egui::Modal::new(egui::Id::new("cropdeck_settings")).show(context, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("cropdeck_settings")).show(context, |ui| {
             ui.set_width(DIALOG_WIDTH);
             ui.heading("Settings");
             ui.add_space(4.0);
@@ -42,7 +42,7 @@ impl CropDeckApp {
     }
 
     pub(super) fn about_dialog(&mut self, context: &egui::Context) {
-        let modal = egui::Modal::new(egui::Id::new("cropdeck_about")).show(context, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("cropdeck_about")).show(context, |ui| {
             ui.set_width(DIALOG_WIDTH);
             ui.heading(format!("CropDeck {}", env!("CARGO_PKG_VERSION")));
             ui.label(env!("CARGO_PKG_DESCRIPTION"));

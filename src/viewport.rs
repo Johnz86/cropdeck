@@ -673,10 +673,10 @@ mod tests {
 
         let image = tile_color_image(&pixels, 1..2);
 
-        assert_eq!(image.size, [2, 1]);
+        assert_eq!(image.resolution(), [2, 1]);
         assert_eq!(
-            image.pixels,
-            vec![Color32::from_rgb(10, 20, 30), Color32::from_rgb(40, 50, 60)]
+            image.pixels(),
+            [Color32::from_rgb(10, 20, 30), Color32::from_rgb(40, 50, 60)]
         );
     }
 
@@ -689,10 +689,10 @@ mod tests {
 
         let image = tile_color_image(&pixels, 0..1);
 
-        assert_eq!(image.size, [2, 1]);
+        assert_eq!(image.resolution(), [2, 1]);
         assert_eq!(
-            image.pixels,
-            vec![
+            image.pixels(),
+            [
                 Color32::from_rgba_unmultiplied(100, 50, 25, 128),
                 Color32::from_rgba_unmultiplied(10, 20, 30, 255)
             ]

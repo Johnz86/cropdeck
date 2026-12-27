@@ -225,7 +225,7 @@ fn shortcut_list(
 impl CropDeckApp {
     pub(super) fn shortcut_dialog(&mut self, context: &egui::Context) {
         self.record_shortcut(context);
-        let modal = egui::Modal::new(egui::Id::new("cropdeck_shortcuts")).show(context, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("cropdeck_shortcuts")).show(context, |ui| {
             ui.set_width(DIALOG_WIDTH);
             ui.heading("Keyboard shortcuts");
             ui.weak("Click a shortcut to record a replacement. Esc cancels, Backspace clears.");
