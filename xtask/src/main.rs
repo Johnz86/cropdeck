@@ -1,3 +1,10 @@
+#[cfg_attr(
+    not(unix),
+    expect(
+        dead_code,
+        reason = "window capture is implemented for X11 sessions only"
+    )
+)]
 mod screenshot;
 #[cfg(unix)]
 mod x11_capture;
