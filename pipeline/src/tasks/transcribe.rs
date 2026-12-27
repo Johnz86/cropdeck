@@ -40,7 +40,7 @@ pub(crate) struct TranscribeStep {
     reasoning_effort: ReasoningEffort,
     json_schema: Option<Map<String, Value>>,
     max_image_edge: NonZeroU32,
-    timeout_seconds: u64,
+    timeout_seconds: u32,
     output_suffix: OutputSuffix,
 }
 
@@ -119,7 +119,7 @@ pub(crate) fn transcribe(
     let reply = chat.complete(
         &step.endpoint,
         &request,
-        Duration::from_secs(step.timeout_seconds),
+        Duration::from_secs(step.timeout_seconds.into()),
     )?;
     if step.json_schema.is_some() {
         ensure_json(&reply)?;
@@ -207,6 +207,13 @@ mod tests {
         assert_eq!(step.output_suffix(), "");
         assert_eq!(step.output_extension(), "txt");
         assert!(serde_json::from_str::<TranscribeStep>(r#"{"unknown":1}"#).is_err());
+    }
+
+    #[test]
+    fn a_timeout_beyond_the_clock_range_is_rejected() {
+        let document = format!(r#"{{"timeout_seconds":{}}}"#, u64::MAX);
+
+        assert!(serde_json::from_str::<TranscribeStep>(&document).is_err());
     }
 
     fn structured_step() -> TranscribeStep {

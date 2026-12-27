@@ -134,9 +134,12 @@ impl<W: Write> EventLines<W> {
         if self.failure.is_some() {
             return;
         }
-        let written = serde_json::to_writer(&mut self.writer, event)
+        let written = serde_json::to_vec(event)
             .map_err(io::Error::from)
-            .and_then(|()| writeln!(self.writer))
+            .and_then(|mut line| {
+                line.push(b'\n');
+                self.writer.write_all(&line)
+            })
             .and_then(|()| self.writer.flush());
         self.failure = written.err();
     }
@@ -181,6 +184,7 @@ fn run(args: &RunArgs, spec: &PipelineSpec, jobs: &[(PathBuf, PathBuf)]) -> Resu
     let mut models = OnnxModelProvider::new(args.models.path.clone());
     let chat = HttpChatClient::new();
     let mut pipeline = Pipeline::new(spec, &mut models, &chat);
+    pipeline.protect_inputs(jobs.iter().map(|(input, _)| input.as_path()));
     let mut failures = 0usize;
     let mut events = EventLines::new(io::stdout());
     for (input, output) in jobs {

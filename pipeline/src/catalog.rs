@@ -215,7 +215,7 @@ fn descriptor(kind: TaskKind) -> Value {
                 field(
                     "timeout_seconds",
                     "Timeout seconds",
-                    integer(0, None),
+                    integer(0, Some(u32::MAX.into())),
                     Some(json!(300)),
                 ),
                 field(

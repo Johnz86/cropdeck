@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use image::{ImageFormat, RgbaImage};
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
 use crate::error::PipelineError;
 use crate::imaging::{crop, load_rgba, save_gray16, save_rgba, trim_transparent};
@@ -39,6 +39,7 @@ pub enum OnExists {
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum RunEvent {
     JobStarted {
+        #[serde(serialize_with = "lossy_path")]
         input: PathBuf,
         steps: usize,
     },
@@ -52,20 +53,32 @@ pub enum RunEvent {
         elapsed_ms: u128,
     },
     JobFinished {
+        #[serde(serialize_with = "lossy_path")]
         input: PathBuf,
+        #[serde(serialize_with = "lossy_paths")]
         outputs: Vec<PathBuf>,
         elapsed_ms: u128,
     },
     JobFailed {
+        #[serde(serialize_with = "lossy_path")]
         input: PathBuf,
         error: String,
     },
+}
+
+fn lossy_path<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&path.to_string_lossy())
+}
+
+fn lossy_paths<S: Serializer>(paths: &[PathBuf], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(paths.iter().map(|path| path.to_string_lossy()))
 }
 
 pub struct Pipeline<'a> {
     spec: &'a PipelineSpec,
     models: &'a mut dyn ModelProvider,
     chat: &'a dyn ChatClient,
+    inputs: HashSet<PathBuf>,
     claimed: HashSet<PathBuf>,
 }
 
@@ -79,8 +92,17 @@ impl<'a> Pipeline<'a> {
             spec,
             models,
             chat,
+            inputs: HashSet::new(),
             claimed: HashSet::new(),
         }
+    }
+
+    pub fn protect_inputs<'p>(&mut self, inputs: impl IntoIterator<Item = &'p Path>) {
+        self.inputs.extend(
+            inputs
+                .into_iter()
+                .filter_map(|input| fs::canonicalize(input).ok()),
+        );
     }
 
     pub fn run(&mut self, input: &Path, output: &Path) -> Result<JobReport, PipelineError> {
@@ -99,9 +121,11 @@ impl<'a> Pipeline<'a> {
             spec,
             models,
             chat,
+            inputs,
             claimed,
         } = self;
-        let mut outputs = OutputSet::new(input, output, spec, claimed, on_exists)?;
+        inputs.insert(fs::canonicalize(input).map_err(PipelineError::io_at(input))?);
+        let mut outputs = OutputSet::new(inputs, output, spec, claimed, on_exists)?;
         let mut image = load_rgba(input)?;
         emit(RunEvent::JobStarted {
             input: input.to_path_buf(),
@@ -212,7 +236,7 @@ fn resolved(path: &Path) -> Result<PathBuf, PipelineError> {
 }
 
 struct OutputSet<'a> {
-    input: PathBuf,
+    inputs: &'a HashSet<PathBuf>,
     directory: PathBuf,
     stem: String,
     extension: String,
@@ -224,7 +248,7 @@ struct OutputSet<'a> {
 
 impl<'a> OutputSet<'a> {
     fn new(
-        input: &Path,
+        inputs: &'a HashSet<PathBuf>,
         output: &Path,
         spec: &PipelineSpec,
         claimed: &'a mut HashSet<PathBuf>,
@@ -240,7 +264,6 @@ impl<'a> OutputSet<'a> {
         let (Some(stem), Some(extension)) = (output.file_stem(), output.extension()) else {
             return Err(unsupported());
         };
-        let input = fs::canonicalize(input).map_err(PipelineError::io_at(input))?;
         let parent = output
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -264,20 +287,22 @@ impl<'a> OutputSet<'a> {
                     }),
             );
             let mut unique = HashSet::with_capacity(paths.len());
-            let mut input_collision = None;
+            let mut collision = None;
             for path in &paths {
                 if !unique.insert(path.clone()) {
                     return Err(PipelineError::DuplicateOutput(path.clone()));
                 }
-                if resolved(path)? == input {
-                    input_collision = Some(path);
+                let on_disk = resolved(path)?;
+                if inputs.contains(&on_disk) || claimed.contains(&on_disk) || claimed.contains(path)
+                {
+                    collision = Some(path);
                 }
             }
             let keeps_existing_files = on_exists != OnExists::Overwrite;
-            let occupied = input_collision.or_else(|| {
+            let occupied = collision.or_else(|| {
                 paths
                     .iter()
-                    .find(|path| claimed.contains(*path) || (keeps_existing_files && path.exists()))
+                    .find(|path| keeps_existing_files && path.exists())
             });
             match (on_exists, occupied) {
                 (_, None) => break paths,
@@ -295,7 +320,7 @@ impl<'a> OutputSet<'a> {
         let final_output = planned[0].clone();
         claimed.extend(planned);
         Ok(Self {
-            input,
+            inputs,
             stem,
             extension,
             final_output,
@@ -325,10 +350,11 @@ impl<'a> OutputSet<'a> {
     }
 
     fn register(&mut self, path: PathBuf) -> Result<PathBuf, PipelineError> {
-        if self.written.contains(&path) {
+        let on_disk = resolved(&path)?;
+        if self.written.contains(&path) || self.written.contains(&on_disk) {
             return Err(PipelineError::DuplicateOutput(path));
         }
-        if resolved(&path)? == self.input || !self.claimed.contains(&path) {
+        if self.inputs.contains(&on_disk) || !self.claimed.contains(&path) {
             return Err(PipelineError::OutputCollision(path));
         }
         self.written.push(path.clone());
@@ -778,9 +804,10 @@ mod tests {
         let input = write_input(&dir, 4, 4);
         let spec = PipelineSpec::from_json(r#"{"version":1,"steps":[{"task":"estimate_depth"}]}"#)
             .expect("valid spec");
+        let inputs = HashSet::from([fs::canonicalize(&input).expect("canonical input")]);
         let mut claimed = HashSet::new();
 
-        let outputs = OutputSet::new(&input, &input, &spec, &mut claimed, OnExists::Increment)
+        let outputs = OutputSet::new(&inputs, &input, &spec, &mut claimed, OnExists::Increment)
             .expect("planned outputs");
 
         assert_eq!(outputs.final_output, dir.path().join("input_2.png"));
@@ -848,6 +875,53 @@ mod tests {
 
         assert!(image::open(&side).is_ok());
         assert!(image::open(&output).is_ok());
+    }
+
+    #[test]
+    fn overwrite_policy_refuses_to_replace_the_input_of_a_later_job() {
+        let dir = TempDir::new().expect("temp dir");
+        let input = write_input(&dir, 4, 4);
+        let later = dir.path().join("result_saved.png");
+        fs::copy(&input, &later).expect("later input");
+        let original = fs::read(&later).expect("later input bytes");
+        let spec =
+            PipelineSpec::from_json(r#"{"version":1,"steps":[{"task":"save","suffix":"_saved"}]}"#)
+                .expect("valid spec");
+        let mut models = FakeModels::default();
+        let chat = FakeChat::replying("unused");
+        let mut pipeline = Pipeline::new(&spec, &mut models, &chat);
+        pipeline.protect_inputs([input.as_path(), later.as_path()]);
+
+        let result = pipeline.run_with(
+            &input,
+            &dir.path().join("result.png"),
+            OnExists::Overwrite,
+            &mut |_| {},
+        );
+
+        assert!(matches!(result, Err(PipelineError::OutputCollision(_))));
+        assert_eq!(fs::read(&later).expect("later input survives"), original);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overwrite_policy_refuses_another_name_for_an_earlier_output() {
+        let dir = TempDir::new().expect("temp dir");
+        let input = write_input(&dir, 4, 4);
+        let first = dir.path().join("first.png");
+        let alias = dir.path().join("alias.png");
+        let spec = PipelineSpec::from_json(r#"{"version":1,"steps":[]}"#).expect("valid spec");
+        let mut models = FakeModels::default();
+        let chat = FakeChat::replying("unused");
+        let mut pipeline = Pipeline::new(&spec, &mut models, &chat);
+        pipeline
+            .run_with(&input, &first, OnExists::Overwrite, &mut |_| {})
+            .expect("first job succeeds");
+        std::os::unix::fs::symlink(&first, &alias).expect("alias");
+
+        let result = pipeline.run_with(&input, &alias, OnExists::Overwrite, &mut |_| {});
+
+        assert!(matches!(result, Err(PipelineError::OutputCollision(_))));
     }
 
     #[test]

@@ -8,7 +8,8 @@ use fast_image_resize::{
 };
 use image::codecs::jpeg::JpegEncoder;
 use image::{
-    GrayImage, ImageBuffer, ImageFormat, ImageReader, Limits, Luma, Pixel, Rgb, RgbImage, RgbaImage,
+    DynamicImage, GrayImage, ImageBuffer, ImageDecoder, ImageFormat, ImageReader, ImageResult,
+    Limits, Luma, Pixel, Rgb, RgbImage, RgbaImage,
 };
 use rayon::prelude::*;
 
@@ -42,13 +43,16 @@ pub(crate) fn load_rgba(path: &Path) -> Result<RgbaImage, PipelineError> {
         .and_then(ImageReader::with_guessed_format)
         .map_err(PipelineError::io_at(path))?;
     reader.limits(limits);
-    let image = reader.decode().map_err(open_error)?.into_rgba8();
-    let dimensions = Dimensions::of(&image);
+    let decoder = reader.into_decoder().map_err(open_error)?;
+    let (width, height) = decoder.dimensions();
+    let dimensions = Dimensions { width, height };
     if dimensions.is_empty() {
         return Err(PipelineError::EmptyImage(path.to_path_buf()));
     }
     within_pixel_budget(dimensions)?;
-    Ok(image)
+    DynamicImage::from_decoder(decoder)
+        .map(DynamicImage::into_rgba8)
+        .map_err(open_error)
 }
 
 pub(crate) fn ensure_parent_dir(path: &Path) -> Result<(), PipelineError> {
@@ -62,25 +66,29 @@ pub(crate) fn ensure_parent_dir(path: &Path) -> Result<(), PipelineError> {
 }
 
 pub(crate) fn save_rgba(image: &RgbaImage, path: &Path) -> Result<(), PipelineError> {
-    ensure_parent_dir(path)?;
-    let result = match ImageFormat::from_path(path) {
-        Ok(ImageFormat::Jpeg) => flatten_onto(image, JPEG_BACKGROUND).save(path),
-        _ => image.save(path),
-    };
-    result.map_err(|source| PipelineError::SaveImage {
-        path: path.to_path_buf(),
-        source,
+    save_encoded(path, |encoded| match ImageFormat::from_path(path)? {
+        ImageFormat::Jpeg => {
+            flatten_onto(image, JPEG_BACKGROUND).write_to(encoded, ImageFormat::Jpeg)
+        }
+        format => image.write_to(encoded, format),
     })
 }
 
 pub(crate) fn save_gray16(image: &Gray16Image, path: &Path) -> Result<(), PipelineError> {
+    save_encoded(path, |encoded| image.write_to(encoded, ImageFormat::Png))
+}
+
+fn save_encoded(
+    path: &Path,
+    encode: impl FnOnce(&mut Cursor<Vec<u8>>) -> ImageResult<()>,
+) -> Result<(), PipelineError> {
     ensure_parent_dir(path)?;
-    image
-        .save_with_format(path, ImageFormat::Png)
-        .map_err(|source| PipelineError::SaveImage {
-            path: path.to_path_buf(),
-            source,
-        })
+    let mut encoded = Cursor::new(Vec::new());
+    encode(&mut encoded).map_err(|source| PipelineError::SaveImage {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    fs::write(path, encoded.into_inner()).map_err(PipelineError::io_at(path))
 }
 
 pub(crate) fn encode_jpeg(image: &RgbImage, quality: u8) -> Result<Vec<u8>, PipelineError> {

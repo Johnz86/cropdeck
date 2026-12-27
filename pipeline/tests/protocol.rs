@@ -193,3 +193,38 @@ fn run_increments_when_the_requested_output_is_the_input() {
             .expect("output path")
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a_name_that_is_not_unicode_does_not_stop_the_batch() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let directory = TempDir::new().expect("temp dir");
+    let image = RgbaImage::from_pixel(4, 4, Rgba([1, 2, 3, 255]));
+    let odd = directory.path().join(OsStr::from_bytes(b"n\xff.png"));
+    let plain = directory.path().join("plain.png");
+    if image.save(&odd).is_err() {
+        return;
+    }
+    image.save(&plain).expect("plain input");
+    let document = directory.path().join("pipeline.json");
+    std::fs::write(&document, r#"{"version":1,"steps":[]}"#).expect("document");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_cropdeck-pipeline"))
+        .args(["run", "--pipeline"])
+        .arg(&document)
+        .arg("--output-dir")
+        .arg(directory.path().join("out"))
+        .args([&odd, &plain])
+        .output()
+        .expect("pipeline runs");
+
+    assert!(output.status.success());
+    let finished = lines(&output.stdout)
+        .iter()
+        .filter(|event| event["event"] == "job_finished")
+        .count();
+    assert_eq!(finished, 2);
+    assert!(directory.path().join("out").join("plain.png").is_file());
+}

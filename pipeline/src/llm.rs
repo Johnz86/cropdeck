@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -116,9 +117,15 @@ impl ChatClient for HttpChatClient {
         timeout: Duration,
     ) -> Result<String, PipelineError> {
         let url = format!("{}/chat/completions", endpoint.trim_end_matches('/'));
+        let public_url = without_credentials(&url);
         let http_error = |source| PipelineError::Http {
-            url: url.clone(),
-            source: Box::new(source),
+            url: public_url.clone().into_owned(),
+            source: Box::new(match source {
+                ureq::Error::BadUri(reason) => {
+                    ureq::Error::BadUri(reason.replace(&url, &public_url))
+                }
+                source => source,
+            }),
         };
         let mut response = self
             .agent
@@ -132,12 +139,27 @@ impl ChatClient for HttpChatClient {
         let body = response.body_mut().read_to_string().map_err(http_error)?;
         if !status.is_success() {
             return Err(PipelineError::HttpStatus {
-                url,
+                url: public_url.into_owned(),
                 status: status.as_u16(),
                 body,
             });
         }
-        completion_text(&url, &body)
+        completion_text(&public_url, &body)
+    }
+}
+
+fn without_credentials(url: &str) -> Cow<'_, str> {
+    let start = url.find("://").map_or(0, |scheme| scheme + 3);
+    let end = url[start..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |length| start + length);
+    match url[start..end].rfind('@') {
+        Some(separator) => Cow::Owned(format!(
+            "{}{}",
+            &url[..start],
+            &url[start + separator + 1..]
+        )),
+        None => Cow::Borrowed(url),
     }
 }
 
@@ -174,6 +196,42 @@ fn completion_text(url: &str, body: &str) -> Result<String, PipelineError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reported_urls_omit_credentials() {
+        assert_eq!(
+            without_credentials("http://user:p@ss@host:8000/v1/chat"),
+            "http://host:8000/v1/chat"
+        );
+        assert_eq!(
+            without_credentials("http://host/v1?mail=a@b"),
+            "http://host/v1?mail=a@b"
+        );
+    }
+
+    #[test]
+    fn failed_requests_do_not_reveal_endpoint_credentials() {
+        let request = ChatRequest {
+            model: "m",
+            messages: Vec::new(),
+            max_tokens: 1,
+            temperature: 0.0,
+            reasoning_effort: ReasoningEffort::Disabled,
+            response_format: None,
+            stream: false,
+        };
+
+        for endpoint in ["http://user:hunter2@127.0.0.1:1/v1", "user:hunter2@host"] {
+            let error = HttpChatClient::new()
+                .complete(endpoint, &request, Duration::from_secs(2))
+                .expect_err("unreachable endpoint");
+
+            let debug = format!("{error:?}");
+            let display = format!("{:#}", anyhow::Error::from(error));
+
+            assert!(!debug.contains("hunter2") && !display.contains("hunter2"));
+        }
+    }
 
     #[test]
     fn request_serializes_to_openai_vision_format() {
