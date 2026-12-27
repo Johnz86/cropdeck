@@ -393,49 +393,68 @@ pub enum ScanControl {
     Cancel,
 }
 
-pub fn scan_images<F>(root: &Path, depth: ScanDepth, emit: &mut F) -> Result<(), ImageIoError>
+pub fn scan_images<F>(root: &Path, depth: ScanDepth, emit: &mut F) -> Result<usize, ImageIoError>
 where
     F: FnMut(Vec<PathBuf>) -> ScanControl,
 {
     let mut pending_directories = VecDeque::from([root.to_path_buf()]);
+    let mut skipped = 0;
 
     while let Some(directory) = pending_directories.pop_front() {
-        let entries = fs::read_dir(&directory).map_err(|source| ImageIoError::ReadDirectory {
-            path: directory.clone(),
-            source,
-        })?;
-        let mut images = Vec::new();
-        let mut subdirectories = Vec::new();
-
-        for entry in entries {
-            let entry = entry.map_err(|source| ImageIoError::ReadDirectory {
-                path: directory.clone(),
-                source,
-            })?;
-            let path = entry.path();
-            let file_type = entry
-                .file_type()
-                .map_err(|source| ImageIoError::InspectEntry {
-                    path: path.clone(),
-                    source,
-                })?;
-
-            if file_type.is_file() && is_supported_image(&path) {
-                images.push(path);
-            } else if depth == ScanDepth::Recursive && file_type.is_dir() {
-                subdirectories.push(path);
+        let contents = match list_directory(&directory, depth) {
+            Ok(contents) => contents,
+            Err(error) if directory == root => return Err(error),
+            Err(error) => {
+                tracing::warn!("skipped a folder while scanning: {error}");
+                skipped += 1;
+                continue;
             }
+        };
+        if emit(contents.images) == ScanControl::Cancel {
+            break;
         }
-
-        sort_paths_naturally(&mut images);
-        sort_paths_naturally(&mut subdirectories);
-        if !images.is_empty() && emit(images) == ScanControl::Cancel {
-            return Ok(());
-        }
-        pending_directories.extend(subdirectories);
+        pending_directories.extend(contents.subdirectories);
     }
 
-    Ok(())
+    Ok(skipped)
+}
+
+struct DirectoryContents {
+    images: Vec<PathBuf>,
+    subdirectories: Vec<PathBuf>,
+}
+
+fn list_directory(directory: &Path, depth: ScanDepth) -> Result<DirectoryContents, ImageIoError> {
+    let read_error = |source| ImageIoError::ReadDirectory {
+        path: directory.to_path_buf(),
+        source,
+    };
+    let mut images = Vec::new();
+    let mut subdirectories = Vec::new();
+
+    for entry in fs::read_dir(directory).map_err(read_error)? {
+        let entry = entry.map_err(read_error)?;
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .map_err(|source| ImageIoError::InspectEntry {
+                path: path.clone(),
+                source,
+            })?;
+
+        if file_type.is_file() && is_supported_image(&path) {
+            images.push(path);
+        } else if depth == ScanDepth::Recursive && file_type.is_dir() {
+            subdirectories.push(path);
+        }
+    }
+
+    sort_paths_naturally(&mut images);
+    sort_paths_naturally(&mut subdirectories);
+    Ok(DirectoryContents {
+        images,
+        subdirectories,
+    })
 }
 
 pub fn decode_image(path: &Path) -> Result<SourceImage, ImageIoError> {
@@ -591,6 +610,49 @@ mod tests {
         .expect("cancelled scan should not fail");
 
         assert_eq!(batches, 1);
+    }
+
+    #[test]
+    fn a_cancelled_scan_stops_in_folders_without_images() {
+        let directory = tempdir().expect("temporary directory should be created");
+        fs::create_dir(directory.path().join("nested")).expect("nested folder");
+        let mut visited = 0;
+
+        scan_images(directory.path(), ScanDepth::Recursive, &mut |_batch| {
+            visited += 1;
+            ScanControl::Cancel
+        })
+        .expect("cancelled scan should not fail");
+
+        assert_eq!(visited, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_subfolder_is_skipped_and_counted() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempdir().expect("temporary directory should be created");
+        let locked = directory.path().join("a_locked");
+        let open = directory.path().join("b_open");
+        fs::create_dir(&locked).expect("locked folder");
+        fs::create_dir(&open).expect("open folder");
+        fs::write(open.join("page1.png"), []).expect("fixture should be written");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("permissions");
+        if fs::read_dir(&locked).is_ok() {
+            return;
+        }
+        let mut images = Vec::new();
+
+        let skipped = scan_images(directory.path(), ScanDepth::Recursive, &mut |batch| {
+            images.extend(batch);
+            ScanControl::Continue
+        })
+        .expect("scan should succeed");
+
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("permissions");
+        assert_eq!(skipped, 1);
+        assert_eq!(images, [open.join("page1.png")]);
     }
 
     #[test]

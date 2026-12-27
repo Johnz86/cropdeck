@@ -193,6 +193,10 @@ impl ImageLoader {
         self.cache.peek(path)
     }
 
+    pub fn clear_cache(&mut self) {
+        self.cache.clear();
+    }
+
     pub fn shutdown(mut self) -> Result<(), LoaderError> {
         self.stop_and_join()
     }
@@ -281,6 +285,11 @@ impl SourceCache {
                 self.used_bytes -= evicted.byte_len();
             }
         }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.used_bytes = 0;
     }
 
     fn get(&mut self, path: &Path) -> Option<SourceImage> {

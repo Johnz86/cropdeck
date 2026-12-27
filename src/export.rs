@@ -349,6 +349,11 @@ impl ExportQueue {
                 .join()
                 .map_err(|_| ExportQueueError::WorkerPanicked)?;
         }
+        for result in self.result_receiver.try_iter() {
+            if let Err(error) = result.outcome {
+                tracing::error!("Export failed: {error}");
+            }
+        }
         Ok(())
     }
 }
@@ -450,12 +455,15 @@ fn encode_pixels(image: &RgbaImage, options: ExportOptions) -> Result<Vec<u8>, E
 
 fn write_new_file(destination: &Path, bytes: &[u8]) -> Result<(), ExportError> {
     let mut output = open_new_file(destination)?;
-    output
-        .write_all(bytes)
-        .map_err(|source| ExportError::WriteDestination {
+    if let Err(source) = output.write_all(bytes) {
+        drop(output);
+        let _cleanup_result = std::fs::remove_file(destination);
+        return Err(ExportError::WriteDestination {
             path: destination.to_path_buf(),
             source,
-        })
+        });
+    }
+    Ok(())
 }
 
 fn open_new_file(destination: &Path) -> Result<File, ExportError> {

@@ -335,6 +335,7 @@ impl CropDeckApp {
             return;
         };
         let mut accepted = Vec::new();
+        let mut unready = Vec::new();
         let errors: Vec<String> = jobs
             .into_iter()
             .filter_map(|job| {
@@ -348,9 +349,12 @@ impl CropDeckApp {
                     });
                 }
                 if automatic
-                    && let Some(error) = self.pipeline_dialog.readiness_error(&job.pipeline)
+                    && let Some(error) = self.pipeline_dialog.readiness_failure(&job.pipeline)
                 {
-                    return Some(format!("Skipped pipeline {name}: {error}"));
+                    unready.push(job.pipeline.id);
+                    return Some(format!(
+                        "Skipped pipeline {name}: {error}; checking the program again"
+                    ));
                 }
                 match queue.enqueue(job) {
                     Ok(id) => {
@@ -363,6 +367,9 @@ impl CropDeckApp {
             .collect();
         for (id, name, input) in accepted {
             self.pipeline_runs.reserve(id, name, Some(input));
+        }
+        for pipeline in unready {
+            self.pipeline_dialog.recheck_readiness(pipeline);
         }
         for error in errors {
             self.report_error(error);
@@ -521,10 +528,13 @@ impl CropDeckApp {
     }
 
     pub(super) fn pipeline_indicator(&mut self, ui: &mut egui::Ui) {
-        if self.pipeline_runs.pending_count() == 0 {
+        let idle = self.pipeline_runs.pending_count() == 0;
+        if idle && self.pipeline_runs.history.is_empty() {
             return;
         }
-        let label = if self.config.pipelines().paused {
+        let label = if idle {
+            String::from("Pipeline history")
+        } else if self.config.pipelines().paused {
             format!(
                 "Pipeline paused, {} waiting",
                 self.pipeline_runs.waiting.len()
@@ -549,36 +559,15 @@ impl CropDeckApp {
         }
         let trigger = ui.button(label);
         let mut action = None;
-        egui::Popup::menu(&trigger).show(|ui| {
-            ui.set_min_width(390.0);
-            if let Some(job) = self.pipeline_runs.running
-                && let Some(entry) = self.pipeline_runs.jobs.get(&job)
-            {
-                ui.horizontal(|ui| {
-                    ui.strong(format!(
-                        "{}: {}",
-                        entry.pipeline,
-                        entry
-                            .input
-                            .as_deref()
-                            .map_or("Models".to_owned(), display_file_name)
-                    ));
-                    if ui.small_button("Cancel").clicked() {
-                        action = Some(QueueAction::Cancel(job));
-                    }
-                });
-                if let Some(step) = &entry.step {
-                    ui.label(step);
-                }
-                if let Some(started) = entry.started {
-                    ui.label(format!("{}s elapsed", started.elapsed().as_secs()));
-                }
-                ui.separator();
-            }
-            for job in &self.pipeline_runs.waiting {
-                if let Some(entry) = self.pipeline_runs.jobs.get(job) {
+        egui::Popup::menu(&trigger)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_min_width(390.0);
+                if let Some(job) = self.pipeline_runs.running
+                    && let Some(entry) = self.pipeline_runs.jobs.get(&job)
+                {
                     ui.horizontal(|ui| {
-                        ui.label(format!(
+                        ui.strong(format!(
                             "{}: {}",
                             entry.pipeline,
                             entry
@@ -586,80 +575,106 @@ impl CropDeckApp {
                                 .as_deref()
                                 .map_or("Models".to_owned(), display_file_name)
                         ));
-                        if ui.small_button("Remove").clicked() {
-                            action = Some(QueueAction::Cancel(*job));
+                        if ui.small_button("Cancel").clicked() {
+                            action = Some(QueueAction::Cancel(job));
                         }
                     });
-                }
-            }
-            ui.separator();
-            if ui
-                .button(if self.config.pipelines().paused {
-                    "Resume"
-                } else {
-                    "Pause"
-                })
-                .clicked()
-            {
-                action = Some(QueueAction::Pause(!self.config.pipelines().paused));
-            }
-            if ui.button("Clear queue").clicked() {
-                action = Some(QueueAction::Clear);
-            }
-            ui.separator();
-            egui::ScrollArea::vertical()
-                .max_height(220.0)
-                .show(ui, |ui| {
-                    for job in &self.pipeline_runs.history {
-                        if let Some(entry) = self.pipeline_runs.jobs.get(job) {
-                            ui.collapsing(
-                                format!(
-                                    "{}: {}",
-                                    entry.pipeline,
-                                    entry
-                                        .input
-                                        .as_deref()
-                                        .map_or("Models".to_owned(), display_file_name)
-                                ),
-                                |ui| match &entry.outcome {
-                                    Some(RunOutcome::Finished {
-                                        outputs,
-                                        output_directory,
-                                    }) => {
-                                        ui.label("Finished");
-                                        if let Some(path) = outputs.first() {
-                                            if ui.button("Reveal").clicked() {
-                                                action = Some(QueueAction::Reveal(path.clone()));
-                                            }
-                                        } else if let Some(path) = output_directory
-                                            && ui.button("Open output folder").clicked()
-                                        {
-                                            action = Some(QueueAction::OpenDirectory(path.clone()));
-                                        }
-                                    }
-                                    Some(RunOutcome::Failed { error, log_tail }) => {
-                                        ui.colored_label(ui.visuals().error_fg_color, error);
-                                        if !log_tail.is_empty() {
-                                            ui.collapsing("Log", |ui| {
-                                                ui.monospace(log_tail);
-                                            });
-                                        }
-                                    }
-                                    Some(RunOutcome::Cancelled) => {
-                                        ui.label("Cancelled");
-                                    }
-                                    None => {}
-                                },
-                            );
-                        }
+                    if let Some(step) = &entry.step {
+                        ui.label(step);
                     }
-                });
-        });
+                    if let Some(started) = entry.started {
+                        ui.label(format!("{}s elapsed", started.elapsed().as_secs()));
+                    }
+                    ui.separator();
+                }
+                for job in &self.pipeline_runs.waiting {
+                    if let Some(entry) = self.pipeline_runs.jobs.get(job) {
+                        ui.horizontal(|ui| {
+                            ui.label(format!(
+                                "{}: {}",
+                                entry.pipeline,
+                                entry
+                                    .input
+                                    .as_deref()
+                                    .map_or("Models".to_owned(), display_file_name)
+                            ));
+                            if ui.small_button("Remove").clicked() {
+                                action = Some(QueueAction::Cancel(*job));
+                            }
+                        });
+                    }
+                }
+                ui.separator();
+                if ui
+                    .button(if self.config.pipelines().paused {
+                        "Resume"
+                    } else {
+                        "Pause"
+                    })
+                    .clicked()
+                {
+                    action = Some(QueueAction::Pause(!self.config.pipelines().paused));
+                }
+                if ui.button("Clear queue").clicked() {
+                    action = Some(QueueAction::Clear);
+                }
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        for job in &self.pipeline_runs.history {
+                            if let Some(entry) = self.pipeline_runs.jobs.get(job) {
+                                ui.collapsing(
+                                    format!(
+                                        "{}: {}",
+                                        entry.pipeline,
+                                        entry
+                                            .input
+                                            .as_deref()
+                                            .map_or("Models".to_owned(), display_file_name)
+                                    ),
+                                    |ui| match &entry.outcome {
+                                        Some(RunOutcome::Finished {
+                                            outputs,
+                                            output_directory,
+                                        }) => {
+                                            ui.label("Finished");
+                                            if let Some(path) = outputs.first() {
+                                                if ui.button("Reveal").clicked() {
+                                                    action =
+                                                        Some(QueueAction::Reveal(path.clone()));
+                                                }
+                                            } else if let Some(path) = output_directory
+                                                && ui.button("Open output folder").clicked()
+                                            {
+                                                action =
+                                                    Some(QueueAction::OpenDirectory(path.clone()));
+                                            }
+                                        }
+                                        Some(RunOutcome::Failed { error, log_tail }) => {
+                                            ui.colored_label(ui.visuals().error_fg_color, error);
+                                            if !log_tail.is_empty() {
+                                                ui.collapsing("Log", |ui| {
+                                                    ui.monospace(log_tail);
+                                                });
+                                            }
+                                        }
+                                        Some(RunOutcome::Cancelled) => {
+                                            ui.label("Cancelled");
+                                        }
+                                        None => {}
+                                    },
+                                );
+                            }
+                        }
+                    });
+            });
         if let Some(action) = action {
             self.apply_queue_action(action);
         }
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_secs(1));
+        if !idle {
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
     }
 
     fn apply_queue_action(&mut self, action: QueueAction) {

@@ -109,14 +109,17 @@ fn edit_field(ui: &mut egui::Ui, field: &FieldDescriptor, object: &mut Map<Strin
                     .iter()
                     .find(|option| option.value == value)
                     .map_or(value.as_str(), |option| option.label.as_str());
-                let response = egui::ComboBox::from_id_salt(&field.name)
+                let mut changed = false;
+                egui::ComboBox::from_id_salt(&field.name)
                     .selected_text(label)
                     .show_ui(ui, |ui| {
                         for option in options {
-                            ui.selectable_value(&mut value, option.value.clone(), &option.label);
+                            changed |= ui
+                                .selectable_value(&mut value, option.value.clone(), &option.label)
+                                .changed();
                         }
                     });
-                if response.response.changed() {
+                if changed {
                     object.insert(field.name.clone(), json!(value));
                     true
                 } else {
@@ -294,6 +297,71 @@ mod tests {
         };
 
         assert_eq!(new_step(&task), json!({"task":"save","suffix":"_snapshot"}));
+    }
+
+    fn text_position(output: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(shape) if shape.galley.text() == text => {
+                    Some(shape.visual_bounding_rect().center())
+                }
+                _other => None,
+            })
+    }
+
+    fn click(position: egui::Pos2, pressed: bool) -> egui::RawInput {
+        egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(position),
+                egui::Event::PointerButton {
+                    pos: position,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn choosing_an_option_updates_the_step() {
+        let option = |value: &str| {
+            serde_json::from_value(json!({"value": value, "label": value})).expect("option")
+        };
+        let field = FieldDescriptor {
+            name: String::from("model"),
+            label: String::from("Model"),
+            required: false,
+            kind: FieldKind::Choice {
+                options: vec![option("general"), option("anime")],
+            },
+            default: Some(json!("general")),
+            default_hint: None,
+        };
+        let context = egui::Context::default();
+        let mut object = Map::new();
+        let mut frame = |input| {
+            let mut output = context.run_ui(input, |ui| {
+                edit_field(ui, &field, &mut object);
+            });
+            output.textures_delta.clear();
+            output
+        };
+
+        for label in ["general", "anime"] {
+            let mut output = frame(egui::RawInput::default());
+            for _settling in 0..3 {
+                output = frame(egui::RawInput::default());
+            }
+            let position = text_position(&output, label).expect("label is visible");
+            frame(click(position, true));
+            frame(click(position, false));
+        }
+
+        assert_eq!(object.get("model"), Some(&json!("anime")));
     }
 
     #[test]

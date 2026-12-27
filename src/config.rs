@@ -319,6 +319,9 @@ impl AppConfig {
 
     pub fn push_recent_source(&mut self, source: RecentSource) {
         self.remove_recent_source(&source.path);
+        if source.path.to_str().is_none() {
+            return;
+        }
         self.recent_sources.insert(0, source);
         self.recent_sources.truncate(MAXIMUM_RECENT_SOURCES);
     }
@@ -594,41 +597,11 @@ fn write_config(file: File, path: &Path, config: &AppConfig) -> Result<(), Confi
         })
 }
 
-#[cfg(not(windows))]
 fn replace_file(temporary_path: &Path, path: &Path) -> Result<(), ConfigError> {
     fs::rename(temporary_path, path).map_err(|source| ConfigError::Replace {
         path: path.to_owned(),
         source,
     })
-}
-
-#[cfg(windows)]
-fn replace_file(temporary_path: &Path, path: &Path) -> Result<(), ConfigError> {
-    if !path.try_exists().map_err(|source| ConfigError::Replace {
-        path: path.to_owned(),
-        source,
-    })? {
-        return fs::rename(temporary_path, path).map_err(|source| ConfigError::Replace {
-            path: path.to_owned(),
-            source,
-        });
-    }
-
-    let backup_path = path.with_extension("json.replacing");
-    let _stale_backup_result = fs::remove_file(&backup_path);
-    fs::rename(path, &backup_path).map_err(|source| ConfigError::Replace {
-        path: path.to_owned(),
-        source,
-    })?;
-    if let Err(source) = fs::rename(temporary_path, path) {
-        let _restore_result = fs::rename(&backup_path, path);
-        return Err(ConfigError::Replace {
-            path: path.to_owned(),
-            source,
-        });
-    }
-    let _cleanup_result = fs::remove_file(backup_path);
-    Ok(())
 }
 
 #[cfg(test)]
@@ -869,5 +842,23 @@ mod tests {
             error,
             ConfigError::Validation(ConfigValidationError::InvalidCacheBudgetMegabytes(127))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_recent_source_that_cannot_be_stored_never_blocks_saving() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let directory = tempfile::tempdir().expect("temporary directory should be created");
+        let path = directory.path().join("config.json");
+        let mut config = AppConfig::default();
+
+        config.push_recent_source(RecentSource::image(PathBuf::from(OsStr::from_bytes(
+            b"page\xff.png",
+        ))));
+
+        assert!(config.recent_sources().is_empty());
+        config.save_to(&path).expect("settings should be saved");
     }
 }

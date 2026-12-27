@@ -409,8 +409,8 @@ impl CropDeckApp {
                     {
                         self.reveal_last_export();
                     }
-                    if self.pending_exports > 0 {
-                        ui.weak(format!("exporting {}", self.pending_exports));
+                    if !self.pending_exports.is_empty() {
+                        ui.weak(format!("exporting {}", self.pending_exports.len()));
                         ui.separator();
                     }
                     let error_color = ui.visuals().error_fg_color;

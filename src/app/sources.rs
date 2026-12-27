@@ -55,6 +55,9 @@ impl CropDeckApp {
                 self.awaited = None;
                 self.capture_plan = None;
                 self.pending_paths.clear();
+                if let Some(loader) = self.loader.as_mut() {
+                    loader.clear_cache();
+                }
                 self.source_field.set_committed(Some(&path));
                 self.notify(format!("Scanning {}", display_file_name(&path)));
                 self.scan = Some(ActiveScan {
@@ -111,8 +114,12 @@ impl CropDeckApp {
                     is_folder,
                     paths,
                 } => self.apply_scan_batch(generation, is_folder, paths),
-                FilesystemEvent::ScanFinished { generation, total } => {
-                    self.finish_scan(generation, total);
+                FilesystemEvent::ScanFinished {
+                    generation,
+                    total,
+                    skipped,
+                } => {
+                    self.finish_scan(generation, total, skipped);
                 }
                 FilesystemEvent::ScanFailed { generation, error } => {
                     self.fail_scan(generation, &error);
@@ -215,7 +222,7 @@ impl CropDeckApp {
         }
     }
 
-    fn finish_scan(&mut self, generation: u64, total: usize) {
+    fn finish_scan(&mut self, generation: u64, total: usize, skipped: usize) {
         if !self.scan_matches(generation) {
             return;
         }
@@ -225,10 +232,14 @@ impl CropDeckApp {
         };
         if scan.is_folder {
             self.config.set_recent_image_count(&scan.root, total);
-            self.notify(format!(
-                "{total} images in {}",
-                display_file_name(&scan.root)
-            ));
+            let name = display_file_name(&scan.root);
+            if skipped == 0 {
+                self.notify(format!("{total} images in {name}"));
+            } else {
+                self.report_error(format!(
+                    "{total} images in {name}; {skipped} folders could not be read"
+                ));
+            }
         }
     }
 
@@ -236,7 +247,7 @@ impl CropDeckApp {
         if !self.scan_matches(generation) {
             return;
         }
-        self.pending_paths.clear();
+        self.flush_pending_paths();
         let Some(scan) = self.scan.take() else {
             return;
         };
@@ -272,6 +283,7 @@ impl CropDeckApp {
                 self.source_field.set_committed(Some(&path));
                 self.open_source(path);
             }
+            DialogKind::ExportDestination if !self.accepts_storable_path(&path) => {}
             DialogKind::ExportDestination => {
                 self.destination_field.set_committed(Some(&path));
                 self.config.export_mut().set_destination(Some(path));

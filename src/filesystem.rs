@@ -68,6 +68,7 @@ pub enum FilesystemEvent {
     ScanFinished {
         generation: u64,
         total: usize,
+        skipped: usize,
     },
     ScanFailed {
         generation: u64,
@@ -474,6 +475,7 @@ where
             send(FilesystemEvent::ScanFinished {
                 generation,
                 total: 1,
+                skipped: 0,
             });
         }
         return;
@@ -485,6 +487,9 @@ where
         if latest_generation.load(Ordering::Acquire) != generation {
             cancelled = true;
             return ScanControl::Cancel;
+        }
+        if paths.is_empty() {
+            return ScanControl::Continue;
         }
         total += paths.len();
         let delivered = send(FilesystemEvent::ScanBatch {
@@ -504,14 +509,18 @@ where
         return;
     }
     match outcome {
-        Ok(()) if total == 0 => {
+        Ok(_) if total == 0 => {
             send(FilesystemEvent::ScanFailed {
                 generation,
                 error: ImageIoError::NoSupportedImages(request.root.clone()),
             });
         }
-        Ok(()) => {
-            send(FilesystemEvent::ScanFinished { generation, total });
+        Ok(skipped) => {
+            send(FilesystemEvent::ScanFinished {
+                generation,
+                total,
+                skipped,
+            });
         }
         Err(error) => {
             send(FilesystemEvent::ScanFailed { generation, error });

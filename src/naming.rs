@@ -192,19 +192,21 @@ impl FilenameTemplate {
         directory: &Path,
         extension: &str,
         context: &FilenameContext,
+        is_reserved: impl Fn(&Path) -> bool,
     ) -> Result<ResolvedFilename, NamingError> {
         let extension = validate_extension(extension)?;
         let mut candidate_context = context.clone();
         loop {
             let stem = self.render(&candidate_context);
             let path = directory.join(format!("{stem}.{extension}"));
-            if !path
-                .try_exists()
-                .map_err(|source| NamingError::CheckCollision {
-                    path: path.clone(),
-                    source,
-                })?
-            {
+            let is_taken = is_reserved(&path)
+                || path
+                    .try_exists()
+                    .map_err(|source| NamingError::CheckCollision {
+                        path: path.clone(),
+                        source,
+                    })?;
+            if !is_taken {
                 return Ok(ResolvedFilename {
                     path,
                     index: candidate_context.index,
@@ -495,7 +497,7 @@ mod tests {
             FilenameTemplate::parse("{source}_{index:03}").expect("template should compile");
 
         let resolved = template
-            .resolve_available(directory.path(), "webp", &context(1))
+            .resolve_available(directory.path(), "webp", &context(1), |_| false)
             .expect("a free path should be found");
 
         assert_eq!(resolved.index(), 3);
@@ -506,13 +508,26 @@ mod tests {
     }
 
     #[test]
+    fn names_reserved_by_queued_exports_are_not_reused() {
+        let directory = tempfile::tempdir().expect("temporary directory should be created");
+        let template = FilenameTemplate::parse("crop_{index:03}").expect("template should compile");
+        let queued = directory.path().join("crop_001.webp");
+
+        let resolved = template
+            .resolve_available(directory.path(), "webp", &context(1), |path| path == queued)
+            .expect("a free path should be found");
+
+        assert_eq!(resolved.path(), directory.path().join("crop_002.webp"));
+    }
+
+    #[test]
     fn extension_cannot_escape_the_destination() {
         let directory = tempfile::tempdir().expect("temporary directory should be created");
         let template =
             FilenameTemplate::parse("{source}_{index}").expect("template should compile");
 
         let error = template
-            .resolve_available(directory.path(), "../png", &context(1))
+            .resolve_available(directory.path(), "../png", &context(1), |_| false)
             .expect_err("extension should be rejected");
 
         assert!(matches!(error, NamingError::InvalidExtension(_)));

@@ -170,7 +170,7 @@ impl CropDeckApp {
             if response.changed() {
                 self.source_field.mark_edited(Instant::now());
             }
-            if response.lost_focus() {
+            if response.lost_focus() && self.source_field.is_edited() {
                 self.source_field.request_commit();
             }
             let idle = self.dialog_in_flight.is_none();
@@ -205,7 +205,7 @@ impl CropDeckApp {
             if response.changed() {
                 self.destination_field.mark_edited(Instant::now());
             }
-            if response.lost_focus() {
+            if response.lost_focus() && self.destination_field.is_edited() {
                 self.destination_field.request_commit();
             }
             choose = ui

@@ -3,6 +3,8 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -82,6 +84,8 @@ pub enum ServiceError {
     Catalog(#[source] serde_json::Error),
     #[error("pipeline program speaks protocol {received}, expected 1")]
     Protocol { received: u32 },
+    #[error("pipeline program reported document version 0")]
+    DocumentVersion,
     #[error("pipeline program failed: {0}")]
     Program(String),
     #[error("pipeline document is invalid: {0}")]
@@ -97,6 +101,7 @@ pub enum ServiceError {
 pub struct ProgramService {
     sender: Option<Sender<ServiceRequest>>,
     receiver: Receiver<ServiceResponse>,
+    closing: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -104,13 +109,24 @@ impl ProgramService {
     pub fn new(repaint: egui::Context, data_directory: PathBuf) -> Result<Self, ServiceError> {
         let (sender, requests) = crossbeam_channel::unbounded();
         let (responses, receiver) = crossbeam_channel::unbounded();
+        let closing = Arc::new(AtomicBool::new(false));
+        let worker_closing = Arc::clone(&closing);
         let worker = thread::Builder::new()
             .name(String::from("cropdeck-program-service"))
-            .spawn(move || service_worker(requests, responses, repaint, data_directory))
+            .spawn(move || {
+                service_worker(
+                    requests,
+                    responses,
+                    repaint,
+                    data_directory,
+                    &worker_closing,
+                );
+            })
             .map_err(ServiceError::Start)?;
         Ok(Self {
             sender: Some(sender),
             receiver,
+            closing,
             worker: Some(worker),
         })
     }
@@ -163,6 +179,7 @@ impl ProgramService {
 
 impl Drop for ProgramService {
     fn drop(&mut self) {
+        self.closing.store(true, Ordering::Release);
         self.sender.take();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -175,9 +192,13 @@ fn service_worker(
     responses: Sender<ServiceResponse>,
     repaint: egui::Context,
     data_directory: PathBuf,
+    closing: &AtomicBool,
 ) {
     let mut catalog_cache = HashMap::<PathBuf, (Option<SystemTime>, ProgramCatalog)>::new();
     while let Ok(request) = requests.recv() {
+        if closing.load(Ordering::Acquire) {
+            break;
+        }
         let response = match request {
             ServiceRequest::Describe { id, executable } => {
                 let result =
@@ -268,34 +289,16 @@ fn check_command(executable: &Path, data_directory: &Path) -> Result<(), Service
     }
 }
 
+#[cfg(windows)]
 fn is_executable(path: &Path) -> bool {
-    #[cfg(windows)]
-    if path.extension().is_none() {
-        let extensions =
-            std::env::var("PATHEXT").unwrap_or_else(|_| String::from(".COM;.EXE;.BAT;.CMD"));
-        if extensions
-            .split(';')
-            .map(|extension| path.with_extension(extension.trim_start_matches('.')))
-            .any(|candidate| candidate.is_file())
-        {
-            return true;
-        }
-    }
-    let Ok(metadata) = fs::metadata(path) else {
-        return false;
-    };
-    if !metadata.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    path.is_file() || (path.extension().is_none() && path.with_extension("exe").is_file())
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
 fn describe_program(
@@ -326,6 +329,9 @@ fn describe_program(
         return Err(ServiceError::Protocol {
             received: catalog.protocol,
         });
+    }
+    if catalog.document_version == 0 {
+        return Err(ServiceError::DocumentVersion);
     }
     cache.insert(path, (modified, catalog.clone()));
     Ok(catalog)
@@ -566,6 +572,27 @@ mod tests {
             result,
             Err(ServiceError::Protocol { received: 2 })
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closing_the_service_abandons_queued_requests() {
+        let directory = TempDir::new().expect("temp dir");
+        let service = ProgramService::new(egui::Context::default(), directory.path().join("data"))
+            .expect("service starts");
+        let script = directory.path().join("slow");
+        fs::write(&script, "#!/bin/sh\nexec sleep 1\n").expect("slow program");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("permissions");
+        for id in 0..6 {
+            service
+                .describe(ServiceRequestId(id), Some(script.clone()))
+                .expect("describe request");
+        }
+        let started = Instant::now();
+
+        drop(service);
+
+        assert!(started.elapsed() < Duration::from_secs(4));
     }
 
     #[cfg(unix)]

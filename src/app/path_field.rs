@@ -51,6 +51,7 @@ pub(super) struct PathField {
     probing: Option<PathBuf>,
     parent_probe: Option<PathBuf>,
     pending_commit: bool,
+    edited: bool,
 }
 
 impl PathField {
@@ -64,6 +65,7 @@ impl PathField {
         self.draft = path
             .map(|path| path.display().to_string())
             .unwrap_or_default();
+        self.edited = false;
         self.state = None;
         self.edited_at = None;
         self.probing = None;
@@ -85,7 +87,12 @@ impl PathField {
             })
     }
 
+    pub(super) const fn is_edited(&self) -> bool {
+        self.edited
+    }
+
     pub(super) fn mark_edited(&mut self, now: Instant) {
+        self.edited = true;
         self.state = None;
         self.edited_at = Some(now);
         self.probing = None;
@@ -112,10 +119,12 @@ impl PathField {
         match self.state.as_ref() {
             Some(PathFieldState::Accepted { path, .. }) => {
                 self.pending_commit = false;
+                self.edited = false;
                 Some(PathCommit::Use(path.clone()))
             }
             Some(PathFieldState::Empty) => {
                 self.pending_commit = false;
+                self.edited = false;
                 Some(PathCommit::Clear)
             }
             Some(PathFieldState::Rejected { .. }) => {
@@ -433,6 +442,21 @@ mod tests {
             Some(PathCommit::Use(PathBuf::from("/tmp/chapter")))
         );
         assert_eq!(field.take_commit(), None);
+    }
+
+    #[test]
+    fn a_draft_counts_as_edited_until_it_is_committed() {
+        let mut field = PathField::from_committed(Some(Path::new("/comics")));
+        assert!(!field.is_edited());
+
+        field.draft_mut().clear();
+        field.mark_edited(Instant::now());
+        assert!(field.is_edited());
+
+        field.request_commit();
+        field.due_probe(Instant::now());
+        assert_eq!(field.take_commit(), Some(PathCommit::Clear));
+        assert!(!field.is_edited());
     }
 
     #[test]

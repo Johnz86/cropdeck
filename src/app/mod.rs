@@ -18,6 +18,7 @@ mod size_rail;
 mod sources;
 mod workspace;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -47,6 +48,7 @@ use self::workspace::WorkspaceState;
 
 const MEBIBYTE: usize = 1_024 * 1_024;
 const STATUS_LIFETIME: Duration = Duration::from_secs(4);
+const ERROR_HOLD: Duration = Duration::from_secs(5);
 const SCAN_MERGE_MINIMUM: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +110,13 @@ impl StatusMessage {
         }
     }
 
+    fn yields_to_info(&self, now: Instant) -> bool {
+        match self.level {
+            StatusLevel::Info => true,
+            StatusLevel::Error => now.duration_since(self.shown_at) >= ERROR_HOLD,
+        }
+    }
+
     fn remaining(&self, now: Instant) -> Option<Duration> {
         match self.level {
             StatusLevel::Info => Some(STATUS_LIFETIME.saturating_sub(now - self.shown_at)),
@@ -137,7 +146,7 @@ pub struct CropDeckApp {
     clipboard: Option<ClipboardService>,
     loader: Option<ImageLoader>,
     awaited: Option<PathBuf>,
-    pending_exports: usize,
+    pending_exports: HashSet<PathBuf>,
     next_export_index: u64,
     status: Option<StatusMessage>,
     filesystem: Option<FilesystemService>,
@@ -230,7 +239,7 @@ impl CropDeckApp {
             clipboard,
             loader,
             awaited: None,
-            pending_exports: 0,
+            pending_exports: HashSet::new(),
             next_export_index: 1,
             config,
             config_persistence,
@@ -273,11 +282,30 @@ impl CropDeckApp {
     }
 
     fn notify(&mut self, text: impl Into<String>) {
-        self.status = Some(StatusMessage::new(text, StatusLevel::Info));
+        if self
+            .status
+            .as_ref()
+            .is_none_or(|status| status.yields_to_info(Instant::now()))
+        {
+            self.status = Some(StatusMessage::new(text, StatusLevel::Info));
+        }
     }
 
     fn report_error(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        tracing::error!("{text}");
         self.status = Some(StatusMessage::new(text, StatusLevel::Error));
+    }
+
+    fn accepts_storable_path(&mut self, path: &Path) -> bool {
+        let storable = path.to_str().is_some();
+        if !storable {
+            self.report_error(format!(
+                "{} cannot be used because its name is not valid Unicode",
+                path.display()
+            ));
+        }
+        storable
     }
 
     fn input_focus(&self, context: &egui::Context) -> InputFocus {
@@ -305,7 +333,7 @@ impl eframe::App for CropDeckApp {
         }
         self.poll_filesystem();
         self.poll_loader(&context);
-        self.poll_pipeline_service();
+        self.poll_pipeline_service(&context);
         self.poll_exports();
         self.poll_pipeline_queue();
         self.poll_clipboard();
@@ -334,6 +362,16 @@ impl eframe::App for CropDeckApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        match self.config_persistence {
+            ConfigPersistence::SaveOnExit => {
+                if let Err(error) = self.config.save() {
+                    self.report_error(format!("Settings could not be saved: {error}"));
+                }
+            }
+            ConfigPersistence::KeepUnreadableFile => {
+                tracing::warn!("settings were not saved to keep the unreadable settings file");
+            }
+        }
         if let Some(loader) = self.loader.take()
             && let Err(error) = loader.shutdown()
         {
@@ -360,16 +398,6 @@ impl eframe::App for CropDeckApp {
             self.report_error(format!("Pipeline queue could not stop cleanly: {error}"));
         }
         self.program_service.take();
-        match self.config_persistence {
-            ConfigPersistence::SaveOnExit => {
-                if let Err(error) = self.config.save() {
-                    self.report_error(format!("Settings could not be saved: {error}"));
-                }
-            }
-            ConfigPersistence::KeepUnreadableFile => {
-                tracing::warn!("settings were not saved to keep the unreadable settings file");
-            }
-        }
     }
 }
 
@@ -425,5 +453,15 @@ mod tests {
         assert_eq!(info.remaining(info.shown_at), Some(STATUS_LIFETIME));
         assert_eq!(info.remaining(later), Some(Duration::ZERO));
         assert_eq!(error.remaining(later), None);
+    }
+
+    #[test]
+    fn a_fresh_error_is_not_replaced_by_information() {
+        let info = StatusMessage::new("Loaded page.webp", StatusLevel::Info);
+        let error = StatusMessage::new("Export failed", StatusLevel::Error);
+
+        assert!(info.yields_to_info(info.shown_at));
+        assert!(!error.yields_to_info(error.shown_at));
+        assert!(error.yields_to_info(error.shown_at + ERROR_HOLD));
     }
 }

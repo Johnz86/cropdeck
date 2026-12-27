@@ -176,6 +176,18 @@ impl PipelineDialog {
         true
     }
 
+    pub(super) fn readiness_failure(&self, definition: &PipelineDefinition) -> Option<&str> {
+        self.readiness
+            .get(&definition.id)
+            .filter(|state| state.program == definition.program)
+            .and_then(|state| state.result.as_ref()?.as_ref().err())
+            .map(String::as_str)
+    }
+
+    pub(super) fn recheck_readiness(&mut self, pipeline: PipelineId) {
+        self.readiness.remove(&pipeline);
+    }
+
     pub(super) fn readiness_error(&self, definition: &PipelineDefinition) -> Option<String> {
         let Some(state) = self.readiness.get(&definition.id) else {
             return Some(String::from("program is being checked"));
@@ -291,6 +303,7 @@ impl CropDeckApp {
             PipelineDialogKind::Executable | PipelineDialogKind::OutputDirectory => {
                 if let Some(target) = target
                     && let Some(path) = paths.into_iter().next()
+                    && self.accepts_storable_path(&path)
                     && let Some(definition) = self
                         .config
                         .pipelines_mut()
@@ -395,7 +408,7 @@ impl CropDeckApp {
         }
     }
 
-    pub(super) fn poll_pipeline_service(&mut self) {
+    pub(super) fn poll_pipeline_service(&mut self, context: &egui::Context) {
         self.request_pipeline_readiness();
         let Some(service) = self.program_service.as_ref() else {
             return;
@@ -468,7 +481,9 @@ impl CropDeckApp {
         let Some(changed_at) = self.pipeline_dialog.changed_at else {
             return;
         };
-        if changed_at.elapsed() < VALIDATION_DELAY {
+        let elapsed = changed_at.elapsed();
+        if elapsed < VALIDATION_DELAY {
+            context.request_repaint_after(VALIDATION_DELAY - elapsed);
             return;
         }
         let Some(catalog) = self.pipeline_dialog.catalog.as_ref() else {
@@ -1203,8 +1218,11 @@ impl CropDeckApp {
                         .pipeline_dialog
                         .catalog
                         .as_ref()
-                        .map_or(1, |catalog| catalog.document_version);
+                        .map_or(definition.document_version, |catalog| {
+                            catalog.document_version
+                        });
                     match definition.render_document(version) {
+                        Ok(_) if self.pipeline_dialog.file_kind.is_some() => {}
                         Ok(document) => {
                             self.pipeline_dialog.export_document = Some(document);
                             self.open_pipeline_picker(PipelineDialogKind::Export, Some(id));
@@ -1312,6 +1330,7 @@ mod tests {
             dialog.readiness_error(&definition).as_deref(),
             Some("program is being checked")
         );
+        assert_eq!(dialog.readiness_failure(&definition), None);
         dialog.readiness.insert(
             definition.id,
             ProgramReadiness {
@@ -1325,6 +1344,10 @@ mod tests {
             dialog.readiness_error(&definition).as_deref(),
             Some("not found")
         );
+        assert_eq!(dialog.readiness_failure(&definition), Some("not found"));
+
+        dialog.recheck_readiness(definition.id);
+        assert_eq!(dialog.readiness_failure(&definition), None);
     }
 
     fn command(executable: &str, arguments: &[&str]) -> PipelineProgram {

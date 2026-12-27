@@ -103,6 +103,7 @@ impl CropDeckApp {
             &plan.destination,
             self.config.export().format().extension(),
             &filename_context,
+            |path| self.pending_exports.contains(path),
         ) {
             Ok(resolved) => resolved,
             Err(error) => {
@@ -114,10 +115,11 @@ impl CropDeckApp {
         let Some(source_image) = self.source.as_ref() else {
             return;
         };
+        let destination = resolved.into_path();
         let request = ExportRequest::new(
             source_image.clone(),
             crop,
-            resolved.into_path(),
+            destination.clone(),
             plan.options,
         );
         let submitted = self
@@ -134,7 +136,7 @@ impl CropDeckApp {
         }
         self.capture_plan = Some(plan);
         self.next_export_index = index.saturating_add(1);
-        self.pending_exports += 1;
+        self.pending_exports.insert(destination);
         self.workspace.history.push(HistoryEntry { crop, index });
         let advancement =
             i64::from(crop.height()) * i64::from(self.config.capture_advance_percent()) / 100;
@@ -151,7 +153,10 @@ impl CropDeckApp {
         let mut worker_error = None;
         loop {
             match queue.poll_result() {
-                Ok(Some(result)) => outcomes.push(result.into_outcome()),
+                Ok(Some(result)) => {
+                    self.pending_exports.remove(result.destination());
+                    outcomes.push(result.into_outcome());
+                }
                 Ok(None) => break,
                 Err(error) => {
                     worker_error = Some(format!("Export worker error: {error}"));
@@ -160,7 +165,6 @@ impl CropDeckApp {
             }
         }
         for outcome in outcomes {
-            self.pending_exports = self.pending_exports.saturating_sub(1);
             match outcome {
                 Ok(receipt) => {
                     self.notify(format!(

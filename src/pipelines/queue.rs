@@ -524,14 +524,14 @@ fn prepare_command(job: &Job, data_directory: &Path) -> Result<(Command, Option<
             command.args(["fetch", "--pipeline", "-"]);
         }
         JobKind::Run(request) => {
-            let input = fs::canonicalize(&request.input)
+            let input = dunce::canonicalize(&request.input)
                 .map_err(|error| format!("Could not open pipeline input: {error}"))?;
             let output_directory = definition
                 .output_directory_for(&input)
                 .map_err(|error| error.to_string())?;
             fs::create_dir_all(&output_directory)
                 .map_err(|error| format!("Could not create pipeline output directory: {error}"))?;
-            let output_directory = fs::canonicalize(output_directory)
+            let output_directory = dunce::canonicalize(output_directory)
                 .map_err(|error| format!("Could not resolve pipeline output directory: {error}"))?;
             match &definition.program {
                 PipelineProgram::Protocol { .. } => {

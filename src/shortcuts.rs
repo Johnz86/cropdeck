@@ -793,6 +793,9 @@ impl ShortcutBindings {
     }
 
     pub fn reset(&mut self, action: ShortcutAction) {
+        for chord in action.spec().defaults {
+            self.unbind_collisions(action, *chord);
+        }
         self.chords[action.index()] = action.spec().defaults.to_vec();
     }
 
@@ -1066,6 +1069,22 @@ mod tests {
         bindings.reset(ShortcutAction::OpenFolder);
         bindings.reset(ShortcutAction::OpenImage);
         assert_eq!(bindings, ShortcutBindings::default());
+    }
+
+    #[test]
+    fn resetting_an_action_takes_its_default_back_from_another_action() {
+        let mut bindings = ShortcutBindings::default();
+        let taken = bindings.chords(ShortcutAction::OpenImage)[0];
+        bindings.unbind_collisions(ShortcutAction::OpenFolder, taken);
+        bindings.assign(ShortcutAction::OpenFolder, None, taken);
+
+        bindings.reset(ShortcutAction::OpenImage);
+
+        assert!(!bindings.chords(ShortcutAction::OpenFolder).contains(&taken));
+        assert_eq!(
+            bindings.action_for(taken, false),
+            Some(ShortcutAction::OpenImage)
+        );
     }
 
     #[test]
