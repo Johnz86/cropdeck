@@ -184,7 +184,7 @@ impl FilesystemService {
     pub fn scan(&self, root: PathBuf, depth: ScanDepth) -> Result<u64, FilesystemError> {
         let generation = self
             .scan_generation
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |generation| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |generation| {
                 generation.checked_add(1)
             })
             .map(|generation| generation + 1)

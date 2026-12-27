@@ -217,7 +217,7 @@ impl RunQueue {
     fn submit(&self, kind: JobKind) -> Result<JobId, QueueError> {
         let id = self
             .next_id
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
                 next.checked_add(1)
             })
             .map(JobId)

@@ -314,7 +314,7 @@ impl ExportQueue {
     pub fn submit(&self, request: ExportRequest) -> Result<ExportJobId, ExportQueueError> {
         let id = self
             .next_id
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current.checked_add(1)
             })
             .map(ExportJobId)

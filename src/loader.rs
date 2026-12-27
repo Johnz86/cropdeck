@@ -140,7 +140,7 @@ impl ImageLoader {
         let generation = match priority {
             LoadPriority::Current => self
                 .latest_generation
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |generation| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |generation| {
                     generation.checked_add(1)
                 })
                 .map(|generation| generation + 1)
